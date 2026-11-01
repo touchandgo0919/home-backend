@@ -1,11 +1,23 @@
+import {
+  authFailureStatement,
+  clientIp,
+  hashToken,
+  isThrottled,
+  newToken,
+  recordAuthFailure,
+  SESSION_LIFETIME_MS,
+  shouldRenewSession,
+  timingSafeEqual,
+  tooManyAuthFailures,
+  TOKEN_HASH_PREFIX,
+} from "./auth.js";
 import { backupRoutes, scheduledBackup } from "./backups.js";
+import { identityRoutes, linkedIdentityRoutes } from "./identities.js";
 import { library } from "./library.js";
 import { proRoutes } from "./pro.js";
 import { register } from "./register.js";
 
 const DEFAULT_TENANT = "zhaotao";
-const COOKIE_NAME = "nav_token";
-const AUTH_LIFETIME_YEARS = 99;
 
 const corsHeaders = (request, env) => {
   const origin = request.headers.get("origin") || "";
@@ -88,19 +100,6 @@ const normalizeSlug = (value) => {
   return slug;
 };
 
-const requireUrl = (value) => {
-  const url = requireText(value, "url");
-  try {
-    const parsed = new URL(url);
-    if (!["http:", "https:"].includes(parsed.protocol)) {
-      throw new Error("Only http and https URLs are supported.");
-    }
-  } catch {
-    throw Object.assign(new Error("A valid URL is required."), { status: 400 });
-  }
-  return url;
-};
-
 const faviconUrlForBookmark = (url) => {
   try {
     return `https://${new URL(url).hostname}/favicon.ico`;
@@ -125,30 +124,9 @@ const requireRole = (value) => {
   return role;
 };
 
-const parseCookies = (request) =>
-  Object.fromEntries(
-    (request.headers.get("cookie") || "")
-      .split(";")
-      .map((part) => part.trim())
-      .filter(Boolean)
-      .map((part) => {
-        const index = part.indexOf("=");
-        return index > -1 ? [part.slice(0, index), decodeURIComponent(part.slice(index + 1))] : [part, ""];
-      })
-  );
-
+// Bearer tokens only. Cookie authentication was removed: the API is cross-origin,
+// so the cookie was never sent by the site and only added CSRF surface.
 const bearerToken = (request) => (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "").trim();
-const authToken = (request) => bearerToken(request) || parseCookies(request)[COOKIE_NAME] || "";
-
-const authCookie = (token) => {
-  const now = new Date();
-  const expires = new Date(now);
-  expires.setFullYear(expires.getFullYear() + AUTH_LIFETIME_YEARS);
-  const maxAge = Math.floor((expires.getTime() - now.getTime()) / 1000);
-  return `${COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAge}; Expires=${expires.toUTCString()}; HttpOnly; SameSite=Lax`;
-};
-
-const clearAuthCookie = () => `${COOKIE_NAME}=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; SameSite=Lax`;
 
 const rawRequestedTenantSlug = (request) => {
   const url = new URL(request.url);
@@ -166,7 +144,7 @@ const emptyNav = () => ({
 
 async function getTenantBySlug(db, slug) {
   const tenant = await db
-    .prepare("SELECT id, slug, name, admin_token, sort_order FROM tenants WHERE slug = ?")
+    .prepare("SELECT id, slug, name, sort_order FROM tenants WHERE slug = ?")
     .bind(slug)
     .first();
   if (!tenant) {
@@ -176,57 +154,85 @@ async function getTenantBySlug(db, slug) {
 }
 
 async function requireActor(request, env, db) {
-  const token = authToken(request);
+  const token = bearerToken(request);
   if (!token) {
     throw Object.assign(new Error("Unauthorized"), { status: 401 });
   }
 
+  const now = Date.now();
+  const ip = await clientIp(request, env);
   const platformToken = env.ADMIN_TOKEN || "";
   const requestedSlug = rawRequestedTenantSlug(request);
   const tenantSlug = requestedSlug || DEFAULT_TENANT;
+  const tokenHash = await hashToken(token);
 
-  if (platformToken && token === platformToken) {
+  // One round trip: failed-attempt throttle state plus the credential lookup. The
+  // plaintext comparison only matches rows not yet converted by the hash migration.
+  const [failures, tokenRows] = await db.batch([
+    authFailureStatement(db, ip, now),
+    db.prepare(
+      `SELECT tenant_tokens.id AS token_id, tenant_tokens.name AS token_name, tenant_tokens.role,
+              tenant_tokens.token AS stored_token, tenant_tokens.kind, tenant_tokens.expires_at,
+              tenant_tokens.last_used_at,
+              tenants.id, tenants.slug, tenants.name, tenants.admin_token, tenants.sort_order
+       FROM tenant_tokens
+       JOIN tenants ON tenants.id = tenant_tokens.tenant_id
+       WHERE tenant_tokens.token IN (?, ?)
+       LIMIT 1`
+    ).bind(tokenHash, token),
+  ]);
+  if (platformToken && await timingSafeEqual(token, platformToken)) {
     const tenant = await getTenantBySlug(db, tenantSlug);
     return { role: "platform", tenant };
   }
 
-  const tokenRow = await db
-    .prepare(
-      `SELECT tenant_tokens.id AS token_id, tenant_tokens.name AS token_name, tenant_tokens.role,
-              tenants.id, tenants.slug, tenants.name, tenants.admin_token, tenants.sort_order
-       FROM tenant_tokens
-       JOIN tenants ON tenants.id = tenant_tokens.tenant_id
-       WHERE tenant_tokens.token = ?`
-    )
-    .bind(token)
-    .first();
-
-  if (tokenRow) {
-    // The original zhaotao administrator owns this installation. Only its
-    // primary admin token receives platform access; extra account tokens do not.
-    const isPrimaryPlatformAdmin = tokenRow.slug === DEFAULT_TENANT
-      && tokenRow.role === "admin"
-      && token === tokenRow.admin_token;
-    if (requestedSlug && requestedSlug !== tokenRow.slug && !isPrimaryPlatformAdmin) {
-      throw Object.assign(new Error("Token does not belong to requested tenant."), { status: 403 });
-    }
-    const tenant = isPrimaryPlatformAdmin && requestedSlug && requestedSlug !== tokenRow.slug
-      ? await getTenantBySlug(db, requestedSlug)
-      : {
-          id: tokenRow.id,
-          slug: tokenRow.slug,
-          name: tokenRow.name,
-          admin_token: tokenRow.admin_token,
-          sort_order: tokenRow.sort_order,
-        };
-    return {
-      role: isPrimaryPlatformAdmin ? "platform" : tokenRow.role,
-      token: { id: tokenRow.token_id, name: tokenRow.token_name },
-      tenant,
-    };
+  const tokenRow = tokenRows.results?.[0];
+  // Stored hashes are never accepted as credentials, even if a backup leaks.
+  const usable = tokenRow
+    && !token.startsWith(TOKEN_HASH_PREFIX)
+    && (tokenRow.expires_at === null || tokenRow.expires_at > now);
+  if (!usable) {
+    // A shared relay IP must not let bad guesses lock out a valid credential.
+    if (isThrottled(failures.results?.[0])) throw tooManyAuthFailures();
+    await recordAuthFailure(db, ip, now);
+    throw Object.assign(new Error("Unauthorized"), { status: 401 });
   }
 
-  throw Object.assign(new Error("Unauthorized"), { status: 401 });
+  const legacyPlaintext = tokenRow.stored_token === token;
+  if (legacyPlaintext) {
+    await db.batch([
+      db.prepare("UPDATE tenant_tokens SET token = ? WHERE id = ? AND token = ?").bind(tokenHash, tokenRow.token_id, token),
+      db.prepare("UPDATE tenants SET admin_token = ? WHERE id = ? AND admin_token = ?").bind(tokenHash, tokenRow.id, token),
+    ]);
+  }
+  if (shouldRenewSession(tokenRow, now)) {
+    await db.prepare("UPDATE tenant_tokens SET expires_at = ?, last_used_at = ? WHERE id = ?")
+      .bind(now + SESSION_LIFETIME_MS, now, tokenRow.token_id)
+      .run();
+  }
+
+  // The original zhaotao administrator owns this installation. Only its
+  // primary admin token receives platform access; extra account tokens do not.
+  const isPrimaryPlatformAdmin = tokenRow.slug === DEFAULT_TENANT
+    && tokenRow.role === "admin"
+    && tokenRow.kind === "api"
+    && (tokenRow.admin_token === tokenHash || tokenRow.admin_token === token);
+  if (requestedSlug && requestedSlug !== tokenRow.slug && !isPrimaryPlatformAdmin) {
+    throw Object.assign(new Error("Token does not belong to requested tenant."), { status: 403 });
+  }
+  const tenant = isPrimaryPlatformAdmin && requestedSlug && requestedSlug !== tokenRow.slug
+    ? await getTenantBySlug(db, requestedSlug)
+    : {
+        id: tokenRow.id,
+        slug: tokenRow.slug,
+        name: tokenRow.name,
+        sort_order: tokenRow.sort_order,
+      };
+  return {
+    role: isPrimaryPlatformAdmin ? "platform" : tokenRow.role,
+    token: { id: tokenRow.token_id, name: tokenRow.token_name, kind: tokenRow.kind },
+    tenant,
+  };
 }
 
 async function getOptionalActor(request, env, db) {
@@ -253,19 +259,17 @@ function requirePlatformAdmin(actor) {
 }
 
 async function getNavForTenant(db, tenant) {
-  const [{ results: categories }, { results: bookmarks }] = await Promise.all([
+  const [{ results: categories }, { results: bookmarks }] = await db.batch([
     db.prepare("SELECT id, name AS category, icon, sort_order FROM categories WHERE tenant_id = ? AND deleted_at IS NULL ORDER BY sort_order, id")
-      .bind(tenant.id)
-      .all(),
+      .bind(tenant.id),
     db.prepare(
       `SELECT id, tenant_id, category_id, title, url, icon_url, sort_order
        FROM bookmarks
        WHERE tenant_id = ? AND deleted_at IS NULL
-       AND category_id IN (SELECT id FROM categories WHERE deleted_at IS NULL)
+       AND category_id IN (SELECT id FROM categories WHERE tenant_id = ? AND deleted_at IS NULL)
        ORDER BY category_id, sort_order, id`
     )
-      .bind(tenant.id)
-      .all(),
+      .bind(tenant.id, tenant.id),
   ]);
 
   const bookmarksByCategory = new Map();
@@ -302,9 +306,10 @@ async function getNav(db, slug) {
 }
 
 async function listTenants(db) {
+  // Credentials are never returned; Tokens are shown once when created or rotated.
   const { results } = await db
     .prepare(
-      `SELECT tenants.id, tenants.slug, tenants.name, tenants.admin_token, tenants.sort_order,
+      `SELECT tenants.id, tenants.slug, tenants.name, tenants.sort_order,
               tenants.created_at, tenants.updated_at,
               COALESCE(
                 (SELECT role FROM tenant_tokens
@@ -321,91 +326,80 @@ async function listTenants(db) {
   return results;
 }
 
+const tokenLabel = (name, role) => `${name} ${role === "admin" ? "管理员" : "编辑者"}`;
+
 async function createTenant(db, body) {
   const slug = normalizeSlug(body.slug);
   const name = requireText(body.name || body.slug, "name");
-  const adminToken = requireText(body.admin_token || body.adminToken, "admin_token");
   const tokenRole = requireRole(body.token_role || body.tokenRole || body.role);
   const sortOrder = Number.isInteger(body.sort_order) ? body.sort_order : Date.now();
-  const result = await db
-    .prepare("INSERT INTO tenants (slug, name, admin_token, sort_order) VALUES (?, ?, ?, ?)")
-    .bind(slug, name, adminToken, sortOrder)
-    .run();
-  await db
-    .prepare("INSERT OR IGNORE INTO tenant_tokens (tenant_id, name, token, role) VALUES (?, ?, ?, ?)")
-    .bind(result.meta.last_row_id, `${name} ${tokenRole === "admin" ? "管理员" : "编辑者"}`, adminToken, tokenRole)
-    .run();
-  return { id: result.meta.last_row_id, slug, name };
+  // Tokens are always generated server-side (256-bit); client-chosen values are ignored.
+  const token = newToken();
+  const tokenHash = await hashToken(token);
+  const [result] = await db.batch([
+    db.prepare("INSERT INTO tenants (slug, name, admin_token, sort_order) VALUES (?, ?, ?, ?)")
+      .bind(slug, name, tokenHash, sortOrder),
+    db.prepare("INSERT INTO tenant_tokens (tenant_id, name, token, role) SELECT id, ?, ?, ? FROM tenants WHERE slug = ?")
+      .bind(tokenLabel(name, tokenRole), tokenHash, tokenRole, slug),
+  ]);
+  return { id: result.meta.last_row_id, slug, name, token };
 }
 
 async function updateTenant(db, id, body) {
   const slug = normalizeSlug(body.slug);
   const name = requireText(body.name || body.slug, "name");
-  const adminToken = String(body.admin_token || body.adminToken || "").trim();
   const tokenRole = requireRole(body.token_role || body.tokenRole || body.role);
   const existing = await db.prepare("SELECT admin_token FROM tenants WHERE id = ?").bind(id).first();
   if (!existing) {
     throw Object.assign(new Error("Tenant not found."), { status: 404 });
   }
-  const assignedToken = adminToken || existing.admin_token;
 
-  if (adminToken) {
-    await db
-      .prepare("UPDATE tenants SET slug = ?, name = ?, admin_token = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
-      .bind(slug, name, adminToken, id)
-      .run();
-  } else {
-    await db
-      .prepare("UPDATE tenants SET slug = ?, name = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
-      .bind(slug, name, id)
-      .run();
+  let token = null;
+  let assignedToken = existing.admin_token;
+  if (body.rotate_token === true) {
+    token = newToken();
+    assignedToken = await hashToken(token);
+  }
+  const tokenName = tokenLabel(name, tokenRole);
+  // The credential and its tenant pointer must change in the same transaction.
+  // A failed role update must never invalidate the old token without returning the new one.
+  const [tenantUpdate] = await db.batch([
+    db.prepare("UPDATE tenants SET slug = ?, name = ?, admin_token = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND admin_token = ?")
+      .bind(slug, name, assignedToken, id, existing.admin_token),
+    db.prepare("UPDATE tenant_tokens SET token = ?, name = ?, role = ?, updated_at = CURRENT_TIMESTAMP WHERE tenant_id = ? AND token = ? AND EXISTS (SELECT 1 FROM tenants WHERE id = ? AND admin_token = ?)")
+      .bind(assignedToken, tokenName, tokenRole, id, existing.admin_token, id, assignedToken),
+    db.prepare("INSERT INTO tenant_tokens (tenant_id, name, token, role) SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM tenants WHERE id = ? AND admin_token = ?) AND NOT EXISTS (SELECT 1 FROM tenant_tokens WHERE tenant_id = ? AND token = ?)")
+      .bind(id, tokenName, assignedToken, tokenRole, id, assignedToken, id, assignedToken),
+  ]);
+  if (!tenantUpdate.meta?.changes) {
+    throw Object.assign(new Error("Tenant changed during update. Please reload and retry."), { status: 409 });
   }
 
-  // 编辑角色时通常不会重新填写 token；因此需要更新该租户当前令牌的角色，
-  // 而不是用 INSERT OR IGNORE 静默跳过已有令牌。
-  const tokenName = `${name} ${tokenRole === "admin" ? "管理员" : "编辑者"}`;
-  const tokenUpdate = await db
-    .prepare("UPDATE tenant_tokens SET name = ?, role = ?, updated_at = CURRENT_TIMESTAMP WHERE tenant_id = ? AND token = ?")
-    .bind(tokenName, tokenRole, id, assignedToken)
-    .run();
-  if (!tokenUpdate.meta.changes) {
-    await db
-      .prepare("INSERT INTO tenant_tokens (tenant_id, name, token, role) VALUES (?, ?, ?, ?)")
-      .bind(id, tokenName, assignedToken, tokenRole)
-      .run();
-  }
-
-  return { id, slug, name };
+  return token ? { id, slug, name, token } : { id, slug, name };
 }
 
-async function listTokens(db, tenantId) {
+async function listTokens(db, actor) {
   const { results } = await db
-    .prepare("SELECT id, name, role, created_at, updated_at FROM tenant_tokens WHERE tenant_id = ? ORDER BY id")
-    .bind(tenantId)
+    .prepare(
+      `SELECT id, name, role, kind, expires_at, last_used_at, created_at, updated_at
+       FROM tenant_tokens
+       WHERE tenant_id = ? AND (expires_at IS NULL OR expires_at > ?)
+       ORDER BY id`
+    )
+    .bind(actor.tenant.id, Date.now())
     .all();
-  return results;
+  return results.map((item) => ({ ...item, current: item.id === actor.token?.id }));
 }
 
 async function createToken(db, tenantId, body) {
-  const name = requireText(body.name, "name");
-  const token = requireText(body.token, "token");
+  const name = requireText(body.name, "name").slice(0, 100);
   const role = requireRole(body.role || "editor");
+  const token = newToken();
   const result = await db
     .prepare("INSERT INTO tenant_tokens (tenant_id, name, token, role) VALUES (?, ?, ?, ?)")
-    .bind(tenantId, name, token, role)
+    .bind(tenantId, name, await hashToken(token), role)
     .run();
-  return { id: result.meta.last_row_id, name, role };
-}
-
-async function createCategory(db, tenantId, body) {
-  const name = requireText(body.name || body.category, "name");
-  const icon = requireText(body.icon || "book", "icon");
-  const sortOrder = Number.isInteger(body.sort_order) ? body.sort_order : Date.now();
-  const result = await db
-    .prepare("INSERT INTO categories (tenant_id, name, icon, sort_order) VALUES (?, ?, ?, ?)")
-    .bind(tenantId, name, icon, sortOrder)
-    .run();
-  return { id: result.meta.last_row_id };
+  return { id: result.meta.last_row_id, name, role, token };
 }
 
 async function updateCategory(db, tenantId, id, body) {
@@ -416,51 +410,6 @@ async function updateCategory(db, tenantId, id, body) {
     .bind(name, icon, id, tenantId)
     .run();
   return { id };
-}
-
-async function createBookmark(db, tenantId, body) {
-  const categoryId = toId(body.category_id);
-  const title = requireText(body.title, "title");
-  const url = requireUrl(body.url);
-  const iconUrl = faviconUrlForBookmark(url);
-  const category = await db
-    .prepare("SELECT id FROM categories WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL")
-    .bind(categoryId, tenantId)
-    .first();
-  if (!category) {
-    throw Object.assign(new Error("Category not found for tenant."), { status: 404 });
-  }
-
-  const sortOrder = Number.isInteger(body.sort_order) ? body.sort_order : Date.now();
-  const result = await db
-    .prepare("INSERT INTO bookmarks (tenant_id, category_id, title, url, icon_url, sort_order) VALUES (?, ?, ?, ?, ?, ?)")
-    .bind(tenantId, categoryId, title, url, iconUrl, sortOrder)
-    .run();
-  return { id: result.meta.last_row_id, icon_url: iconUrl };
-}
-
-async function updateBookmark(db, tenantId, id, body) {
-  const categoryId = toId(body.category_id);
-  const title = requireText(body.title, "title");
-  const url = requireUrl(body.url);
-  const iconUrl = faviconUrlForBookmark(url);
-  const category = await db
-    .prepare("SELECT id FROM categories WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL")
-    .bind(categoryId, tenantId)
-    .first();
-  if (!category) {
-    throw Object.assign(new Error("Category not found for tenant."), { status: 404 });
-  }
-
-  await db
-    .prepare(
-      `UPDATE bookmarks
-       SET tenant_id = ?, category_id = ?, title = ?, url = ?, icon_url = ?, updated_at = CURRENT_TIMESTAMP
-       WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`
-    )
-    .bind(tenantId, categoryId, title, url, iconUrl, id, tenantId)
-    .run();
-  return { id, icon_url: iconUrl };
 }
 
 async function reorder(db, tenantId, table, ids, categoryId) {
@@ -508,6 +457,11 @@ export async function onRequest(context) {
   const parts = path.split("/").filter(Boolean);
 
   try {
+    // Freeze every route during the final D1 export. Even GET auth requests can
+    // renew sessions, so a write-only block would still permit database drift.
+    if (env.MIGRATION_READ_ONLY === "true") {
+      return json({ error: "服务正在迁移，请稍后重试。Service migration in progress." }, 503, { "retry-after": "120" });
+    }
     const db = requireDb(env);
 
     if (method === "POST" && path === "auth/register") {
@@ -541,22 +495,33 @@ export async function onRequest(context) {
 
     if (method === "POST" && path === "auth/token") {
       const body = await readJson(request);
-      const authRequest = new Request(request.url, { headers: { authorization: `Bearer ${requireText(body.token, "token")}` } });
-      const actor = await requireActor(authRequest, env, db);
+      // Keep the original headers so throttling sees the real client address.
+      const headers = new Headers(request.headers);
+      headers.set("authorization", `Bearer ${requireText(body.token, "token")}`);
+      const actor = await requireActor(new Request(request.url, { headers }), env, db);
       return json({
         role: actor.role,
         tenant: { id: actor.tenant.id, slug: actor.tenant.slug, name: actor.tenant.name },
-      }, 200, {
-        "set-cookie": authCookie(requireText(body.token, "token")),
       });
     }
 
     if (method === "POST" && path === "auth/logout") {
-      return json({ ok: true }, 200, { "set-cookie": clearAuthCookie() });
+      // Signing out ends an expiring session server-side. Long-lived API Tokens
+      // are revoked explicitly from the admin page instead.
+      const actor = await getOptionalActor(request, env, db).catch(() => null);
+      if (actor?.token?.kind === "session") {
+        await db.prepare("DELETE FROM tenant_tokens WHERE id = ? AND kind = 'session'").bind(actor.token.id).run();
+      }
+      return json({ ok: true });
     }
+
+    const identity = await identityRoutes(request, env, db, path, { getNavForTenant });
+    if (identity) return json(identity.body, identity.status);
 
     const actor = await requireActor(request, env, db);
     const tenantId = actor.tenant.id;
+    const linked = await linkedIdentityRoutes(request, env, db, actor, path);
+    if (linked) return json(linked.body, linked.status);
     const pro = await proRoutes(request, env, actor, path);
     if (pro) return json(pro.body, pro.status);
     const backup = await backupRoutes(request, env, actor, path);
@@ -588,7 +553,7 @@ export async function onRequest(context) {
 
     if (method === "GET" && path === "tokens") {
       requireTenantAdmin(actor);
-      return json({ data: await listTokens(db, tenantId) });
+      return json({ data: await listTokens(db, actor) });
     }
 
     if (method === "POST" && path === "tokens") {
@@ -602,36 +567,9 @@ export async function onRequest(context) {
       return json({ ok: true });
     }
 
-    if (method === "POST" && path === "categories") {
-      return json(await createCategory(db, tenantId, await readJson(request)), 201);
-    }
-
+    // POST/DELETE categories and POST/PUT/DELETE bookmarks are served by library.js.
     if (method === "PUT" && parts[0] === "categories" && parts[1]) {
       return json(await updateCategory(db, tenantId, toId(parts[1]), await readJson(request)));
-    }
-
-    if (method === "DELETE" && parts[0] === "categories" && parts[1]) {
-      await db.prepare("DELETE FROM categories WHERE id = ? AND tenant_id = ?").bind(toId(parts[1]), tenantId).run();
-      return json({ ok: true });
-    }
-
-    if (method === "POST" && path === "bookmarks") {
-      return json(await createBookmark(db, tenantId, await readJson(request)), 201);
-    }
-
-    if (method === "PUT" && parts[0] === "bookmarks" && parts[1]) {
-      return json(await updateBookmark(db, tenantId, toId(parts[1]), await readJson(request)));
-    }
-
-    if (method === "DELETE" && parts[0] === "bookmarks" && parts[1]) {
-      await db
-        .prepare(
-          `DELETE FROM bookmarks
-           WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`
-        )
-        .bind(toId(parts[1]), tenantId)
-        .run();
-      return json({ ok: true });
     }
 
     if (method === "POST" && path === "reorder/categories") {
@@ -647,14 +585,25 @@ export async function onRequest(context) {
     return json({ error: "Not found" }, 404);
   } catch (error) {
     if (path === "auth/register" && !error.status) {
+      console.error("registration failed", error);
       return json({ error: "注册暂未完成，请稍后使用同一注册凭据重试。" }, 500);
     }
-    return json({ error: error.message || "Unexpected error" }, error.status || 500);
+    if (!error.status && /UNIQUE constraint failed/i.test(String(error.message))) {
+      return json({ error: "数据已存在。Already exists." }, 409);
+    }
+    if (!error.status) {
+      // Never expose database or runtime internals to clients.
+      console.error("unhandled error", path, error);
+      return json({ error: "服务器错误，请稍后重试。Server error, please retry." }, 500);
+    }
+    return json({ error: error.message || "Unexpected error" }, error.status);
   }
 }
 
 export default {
-  async scheduled(event, env, ctx) { ctx.waitUntil(scheduledBackup(env)); },
+  async scheduled(event, env, ctx) {
+    if (env.MIGRATION_READ_ONLY !== "true") ctx.waitUntil(scheduledBackup(env));
+  },
   async fetch(request, env) {
     if (request.method.toUpperCase() === "OPTIONS") {
       return new Response(null, { status: 204, headers: corsHeaders(request, env) });

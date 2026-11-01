@@ -57,12 +57,16 @@ test('only the primary zhaotao admin token receives platform access', async () =
   assert.equal((await call('auth/session',null,'existing-admin')).body.role,'platform');
   assert.equal((await call('tenants',null,'existing-admin')).status,200);
   assert.equal((await call('tokens',null,'existing-admin')).status,200);
-  assert.equal((await call('tenants',{slug:'other',admin_token:'other-token'},'existing-admin')).status,201);
+  const created=await call('tenants',{slug:'other',admin_token:'chosen-by-client'},'existing-admin');
+  assert.equal(created.status,201);
+  assert.match(created.body.token,/^[a-f0-9]{64}$/);
+  assert.equal((await call('auth/session',null,'chosen-by-client')).status,401);
+  const otherToken=created.body.token;
   assert.equal((await call('nav?tenant=other',null,'existing-admin')).status,200);
   sql.prepare("INSERT INTO tenant_tokens (tenant_id,name,token,role) VALUES (1,'Extra admin','extra-admin','admin')").run();
   assert.equal((await call('auth/session',null,'extra-admin')).body.role,'admin');
   assert.equal((await call('tenants',null,'extra-admin')).status,403);
-  assert.equal((await call('tenants',null,'other-token')).status,403);
+  assert.equal((await call('tenants',null,otherToken)).status,403);
   assert.equal((await call('nav?tenant=other',null,'extra-admin')).status,403);
   assert.equal((await call('tenants',null,'platform-test-token')).status,200);
 });
@@ -70,7 +74,7 @@ test('only the primary zhaotao admin token receives platform access', async () =
 test('registration retries and legacy auth cannot resurrect a revoked signup token', async () => {
   const {sql,call}=setup();
   const {body}=await call('auth/register',signup);
-  sql.prepare('DELETE FROM tenant_tokens WHERE token=?').run(body.token);
+  sql.prepare('DELETE FROM tenant_tokens WHERE tenant_id=?').run(body.nav.tenant.id);
   assert.equal((await call('auth/register',signup)).status,409);
   assert.equal((await call(`auth/session?tenant=${body.nav.tenant.slug}`,null,body.token)).status,401);
   assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM tenant_tokens').get().n,1);

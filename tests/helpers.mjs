@@ -14,6 +14,7 @@ export function setup() {
     INSERT INTO bookmarks (tenant_id,category_id,title,url) VALUES (1,1,'Existing bookmark','https://existing.example/');`);
   sql.exec(readFileSync(new URL('../migrations/0007_library_tools.sql', import.meta.url), 'utf8'));
   sql.exec(readFileSync(new URL('../migrations/0008_pro_tools.sql', import.meta.url), 'utf8'));
+  sql.exec(readFileSync(new URL('../migrations/0009_auth_hardening.sql', import.meta.url), 'utf8'));
   const db = {
     prepare(query) {
       let args = [];
@@ -31,8 +32,8 @@ export function setup() {
     },
   };
   const env = {DB:db,ADMIN_TOKEN:'platform-test-token',REGISTRATION_LIMITER:{async limit(){return {success:true};}}};
-  const call = async (path, body, token, method) => {
-    const request = new Request(`https://api.example/api/${path}`, {method:method || (body?'POST':'GET'),headers:{'content-type':'application/json','cf-connecting-ip':'192.0.2.1',...(token?{authorization:`Bearer ${token}`}:{})},...(body?{body:JSON.stringify(body)}:{})});
+  const call = async (path, body, token, method, extraHeaders = {}) => {
+    const request = new Request(`https://api.example/api/${path}`, {method:method || (body?'POST':'GET'),headers:{'content-type':'application/json','cf-connecting-ip':'192.0.2.1',...(token?{authorization:`Bearer ${token}`}:{}),...extraHeaders},...(body?{body:JSON.stringify(body)}:{})});
     const response = await onRequest({request,env,params:{path:path.split('?')[0]}});
     return {status:response.status,body:await response.json()};
   };

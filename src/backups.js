@@ -1,5 +1,5 @@
 import { problem, sha } from './library.js';
-const TABLES=['tenants','tenant_tokens','categories','bookmarks','write_requests','tenant_entitlements','bookmark_tags','pro_link_checks','pro_link_check_usage'];
+const TABLES=['tenants','tenant_tokens','categories','bookmarks','write_requests','tenant_entitlements','bookmark_tags','pro_link_checks','pro_link_check_usage','user_identities'];
 const RETENTION=35*86400;
 export async function createBackup(env){
  if(!env.HOME_BACKUPS)throw problem('Backup storage is not configured.',503);
@@ -51,6 +51,8 @@ export async function scheduledBackup(env){
   env.DB.prepare('DELETE FROM bookmarks WHERE deleted_at IS NOT NULL AND deleted_at<?').bind(cutoff),
   env.DB.prepare('DELETE FROM categories WHERE deleted_at IS NOT NULL AND deleted_at<?').bind(cutoff),
   env.DB.prepare('DELETE FROM pro_link_check_usage WHERE day<?').bind(new Date(Date.now()-90*86400000).toISOString().slice(0,10)),
-  env.DB.prepare('DELETE FROM backup_runs WHERE created_at<?').bind(Date.now()-RETENTION*1000)
+  env.DB.prepare('DELETE FROM backup_runs WHERE created_at<?').bind(Date.now()-RETENTION*1000),
+  env.DB.prepare("DELETE FROM tenant_tokens WHERE kind='session' AND expires_at<?").bind(Date.now()),
+  env.DB.prepare('DELETE FROM auth_failures WHERE expires_at<?').bind(Date.now())
  ]);
 }

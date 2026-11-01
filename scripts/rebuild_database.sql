@@ -67,13 +67,13 @@ CREATE INDEX idx_bookmarks_tenant_id ON bookmarks(tenant_id, id);
 CREATE INDEX idx_bookmarks_category_tenant ON bookmarks(category_id, tenant_id);
 
 INSERT INTO tenants (slug, name, admin_token, sort_order)
-VALUES ('zhaotao', 'zhaotao', '76228f6039d240938f550232266157e066a778401c04479cabfa69289b92f5b4', 0);
+VALUES ('zhaotao', 'zhaotao', 'sha256:' || lower(hex(randomblob(32))), 0);
 
 INSERT INTO tenant_tokens (tenant_id, name, token, role)
 VALUES (
   (SELECT id FROM tenants WHERE slug = 'zhaotao'),
   'zhaotao 管理员',
-  '76228f6039d240938f550232266157e066a778401c04479cabfa69289b92f5b4',
+  (SELECT admin_token FROM tenants WHERE slug = 'zhaotao'),
   'admin'
 );
 

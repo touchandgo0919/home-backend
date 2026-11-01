@@ -47,7 +47,6 @@ fs.writeFileSync("migrations/0001_init.sql", sql);
 const defaultTenant = {
   slug: "zhaotao",
   name: "zhaotao",
-  adminToken: "76228f6039d240938f550232266157e066a778401c04479cabfa69289b92f5b4",
 };
 
 let rebuildSql = `-- Rebuild the full multi-tenant D1 database.
@@ -119,13 +118,13 @@ CREATE INDEX idx_bookmarks_tenant_id ON bookmarks(tenant_id, id);
 CREATE INDEX idx_bookmarks_category_tenant ON bookmarks(category_id, tenant_id);
 
 INSERT INTO tenants (slug, name, admin_token, sort_order)
-VALUES ('${quote(defaultTenant.slug)}', '${quote(defaultTenant.name)}', '${quote(defaultTenant.adminToken)}', 0);
+VALUES ('${quote(defaultTenant.slug)}', '${quote(defaultTenant.name)}', 'sha256:' || lower(hex(randomblob(32))), 0);
 
 INSERT INTO tenant_tokens (tenant_id, name, token, role)
 VALUES (
   (SELECT id FROM tenants WHERE slug = '${quote(defaultTenant.slug)}'),
   '${quote(defaultTenant.name)} 管理员',
-  '${quote(defaultTenant.adminToken)}',
+  (SELECT admin_token FROM tenants WHERE slug = '${quote(defaultTenant.slug)}'),
   'admin'
 );
 

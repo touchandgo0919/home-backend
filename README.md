@@ -102,3 +102,28 @@ Migration `0008_pro_tools.sql` adds optional per-account Pro entitlements, bookm
 - `PUT`/`DELETE /api/pro/admin/entitlements/:tenant_id`: platform-only manual preview grants, with optional expiry.
 
 Full daily backups and account JSON exports include tags. Existing free accounts retain bookmark access, import/export and recovery. Payment integration will be added only after a merchant channel is selected.
+
+## Auth hardening and Google Sign-In
+
+Apply migration `0009_auth_hardening.sql` before deploying this version. It adds expiring session Tokens, failed-login throttling (`auth_failures`), and external sign-in identities (`user_identities`).
+
+1. **Secrets (never commit to `wrangler.toml`)**:
+   ```bash
+   npx wrangler secret put ADMIN_TOKEN
+   npx wrangler secret put PROXY_SHARED_SECRET
+   ```
+   Set the matching `X-Home-Proxy-Secret` header in `ops/nginx-home-api.conf` so the Worker trusts `X-Real-IP` from the Aliyun relay and rate-limits per client IP.
+2. **Hash existing plaintext Tokens in D1**:
+   The Worker transparently upgrades legacy plaintext Tokens on first use, and you can convert all existing rows at once without rotating user credentials:
+   ```bash
+   npx wrangler d1 execute homepage --remote --json --command \
+     "SELECT 'tenants' AS table_name, id, admin_token AS token FROM tenants UNION ALL SELECT 'tenant_tokens', id, token FROM tenant_tokens" \
+     > /private/path/tokens.json
+   node scripts/hash-legacy-tokens.mjs /private/path/tokens.json /private/path/hash-updates.sql
+   npx wrangler d1 execute homepage --remote --file /private/path/hash-updates.sql
+   ```
+3. **Google Sign-In (optional)**:
+   Set `GOOGLE_CLIENT_ID` in `home-backend/wrangler.toml` (comma-separated Web client IDs if using multiple origins).
+   - `GET /api/auth/config`: public Google Client ID configuration.
+   - `POST /api/auth/google`: verifies a Google ID token (`RS256` against Google JWKS, `iss`, `aud`, `exp`, optional `nonce`), provisions or loads the account keyed by `(provider='google', sub)`, and returns an expiring 90-day session Token.
+   - `POST /api/auth/google/link`, `GET /api/auth/identities`, `DELETE /api/auth/identities/:id`: link or unlink Google accounts for an authenticated user (unlinking also revokes active sessions created via that identity).

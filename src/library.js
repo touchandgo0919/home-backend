@@ -16,6 +16,14 @@ export async function readBody(request) {
   try{return JSON.parse(new TextDecoder().decode(bytes));}catch{throw problem('Invalid JSON.');}
 }
 const rows = async statement => (await statement.all()).results;
+// Per-account storage caps (Trash included) keep one account from exhausting D1 or
+// pushing the shared nightly backup past its size limit.
+export const MAX_CATEGORIES=500, MAX_BOOKMARKS=10000;
+async function ensureCapacity(db,tenant,{categories=0,bookmarks=0}){
+ const [c,b]=await db.batch([db.prepare('SELECT COUNT(*) AS n FROM categories WHERE tenant_id=?').bind(tenant),db.prepare('SELECT COUNT(*) AS n FROM bookmarks WHERE tenant_id=?').bind(tenant)]);
+ if(categories&&c.results[0].n+categories>MAX_CATEGORIES)throw problem(`Each account can keep up to ${MAX_CATEGORIES} collections, including Trash.`,409);
+ if(bookmarks&&b.results[0].n+bookmarks>MAX_BOOKMARKS)throw problem(`Each account can keep up to ${MAX_BOOKMARKS} bookmarks, including Trash.`,409);
+}
 const activeCategory = async (db,tenant,id) => {const c=await db.prepare('SELECT id,name FROM categories WHERE tenant_id=? AND id=? AND deleted_at IS NULL').bind(tenant,id).first();if(!c)throw problem('Category not found.',404);return c;};
 export async function exportTenant(db,tenant) {
  const [c,b,t]=await db.batch([

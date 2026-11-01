@@ -12,7 +12,9 @@ CREATE TABLE IF NOT EXISTS tenants (
 );
 
 INSERT OR IGNORE INTO tenants (slug, name, admin_token, sort_order)
-VALUES ('zhaotao', 'zhaotao', '76228f6039d240938f550232266157e066a778401c04479cabfa69289b92f5b4', 0);
+-- The initial credential is random and unknown; rotate it from the admin UI
+-- with the platform ADMIN_TOKEN secret. Never commit real credentials here.
+VALUES ('zhaotao', 'zhaotao', 'sha256:' || lower(hex(randomblob(32))), 0);
 
 DROP INDEX IF EXISTS idx_categories_sort;
 

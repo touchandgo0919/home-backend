@@ -2,9 +2,13 @@ name = "home-backend"
 main = "src/index.js"
 compatibility_date = "2026-07-12"
 
+# Credentials are Worker secrets and must never be committed:
+#   npx wrangler secret put ADMIN_TOKEN           # platform administrator token
+#   npx wrangler secret put PROXY_SHARED_SECRET   # matches the Aliyun Nginx proxy header
 [vars]
-ADMIN_TOKEN = "76228f6039d240938f550232266157e066a778401c04479cabfa69289b92f5b4"
 CORS_ORIGIN = "*"
+# Google OAuth Web client ID(s), comma-separated. Empty disables Google sign-in.
+GOOGLE_CLIENT_ID = "430474605275-elquverqmmjdufjo8s8t5siein6pdlkm.apps.googleusercontent.com,430474605275-2lq5er1oqc6ihl81q475n0v6e7kuth5j.apps.googleusercontent.com"
 
 [[d1_databases]]
 binding = "DB"
