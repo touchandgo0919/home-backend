@@ -5,15 +5,7 @@
   "type": "module",
   "scripts": {
     "test": "node --test tests/*.test.mjs",
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
-    "db:create": "wrangler d1 create homepage",
-    "db:migrate:local": "wrangler d1 migrations apply homepage --local",
-    "db:migrate:remote": "wrangler d1 migrations apply homepage --remote",
-    "cf:setup": "node scripts/setup-cloudflare.mjs",
+    "dev": "node local/server.mjs",
     "seed:generate": "node scripts/generate-seed.mjs"
-  },
-  "devDependencies": {
-    "wrangler": "^4.24.3"
   }
 }
