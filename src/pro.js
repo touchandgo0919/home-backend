@@ -1,4 +1,5 @@
 import { problem, readBody } from './library.js';
+import { toolItems } from './tool-items.js';
 
 const idOf = value => {
   const id = Number(value);
@@ -61,7 +62,10 @@ export async function proRoutes(request, env, actor, path) {
   const ok = (body, status = 200) => ({ body, status });
   if (method === 'GET' && path === 'pro/status') {
     return ok({ ...await entitlement(db, actor), purchase_available: false,
-      features: ['tags', 'smart_filters', 'bulk_move', 'link_check'] });
+      features: ['tags', 'smart_filters', 'bulk_move', 'link_check', 'notes', 'tasks'] });
+  }
+  if (path === 'pro/items' || /^pro\/items\/\d+$/.test(path)) {
+    return toolItems(request, db, tenant, path, await entitlement(db, actor));
   }
   if (path.startsWith('pro/admin/entitlements/')) {
     if (actor.role !== 'platform') throw problem('Platform administrator required.', 403);

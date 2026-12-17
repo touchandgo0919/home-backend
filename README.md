@@ -9,6 +9,14 @@ release. See the [production architecture](../docs/home-deployment-architecture.
 
 ## Safe backend release
 
+For the toolbox release, apply `migrations/0010_tool_items.sql` after the
+verified pre-release backup, before starting the updated API and scheduled
+backup code. Both read the new table. Deploy the frontend last.
+Notes and tasks share the navigation account. Pro is required for creation
+and editing. Viewing, downloading and deletion remain available after expiry.
+Full backups and per-account backup downloads include these records.
+The bookmark restore flow merges only collections and bookmarks.
+
 1. Take and validate a fresh backup with `systemctl start home-amd2-backup.service`.
    Check its result and the SHA-256 manifest on the restricted offsite SFTP store.
 2. Review pending SQLite migrations and apply only those required by the new code.

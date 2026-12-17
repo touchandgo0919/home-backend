@@ -1,5 +1,5 @@
 import { problem, sha } from './library.js';
-const TABLES=['tenants','tenant_tokens','categories','bookmarks','write_requests','tenant_entitlements','bookmark_tags','pro_link_checks','pro_link_check_usage','user_identities'];
+const TABLES=['tenants','tenant_tokens','categories','bookmarks','write_requests','tenant_entitlements','bookmark_tags','pro_link_checks','pro_link_check_usage','user_identities','tool_items'];
 const RETENTION=35*86400;
 export async function createBackup(env){
  if(!env.HOME_BACKUPS)throw problem('Backup storage is not configured.',503);
@@ -39,7 +39,9 @@ export async function backupRoutes(request,env,actor,path){
   if(await sha(text)!==meta.checksum)throw problem('Backup integrity check failed.',503);
   const snapshot=JSON.parse(text),tenant=actor.tenant.id;
   const categories=snapshot.tables.categories.filter(g=>g.tenant_id===tenant&&!g.deleted_at).map(g=>({name:g.name,icon:g.icon,links:snapshot.tables.bookmarks.filter(b=>b.tenant_id===tenant&&b.category_id===g.id&&!b.deleted_at).map(b=>({title:b.title,url:b.url,icon_url:b.icon_url,tags:(snapshot.tables.bookmark_tags||[]).filter(t=>t.tenant_id===tenant&&t.bookmark_id===b.id).map(t=>t.tag)}))}));
-  return {body:{format:'home-navigation',version:1,exported_at:new Date(snapshot.created_at).toISOString(),categories},status:200};
+  const tool_items=(snapshot.tables.tool_items||[]).filter(row=>row.tenant_id===tenant)
+   .map(({kind,content,due_date,done,bookmark_id,updated_at})=>({kind,content,due_date,done,bookmark_id,updated_at}));
+  return {body:{format:'home-navigation',version:1,exported_at:new Date(snapshot.created_at).toISOString(),categories,tool_items},status:200};
  }
  return null;
 }
