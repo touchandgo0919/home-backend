@@ -44,7 +44,10 @@ test('tenant isolation applies to trash, restores, checks, imports and backups',
  await call('bookmarks/1',null,other,'DELETE');assert.equal((await call('nav',null,token)).body.data[0].links.length,1);
  assert.equal((await call('trash/restore',{type:'bookmarks',id:1},other)).status,404);
  const store=new Map();env.HOME_BACKUPS={put:async(k,v)=>store.set(k,v),get:async k=>store.get(k)};
- const backup=await createBackup(env);const view=await call('backups/'+backup.id,null,other);assert.equal(view.body.categories.length,1);assert.equal(view.body.categories[0].links.length,0);
+ const backup=await createBackup(env);
+ assert.equal((await call('backups/'+backup.id,null,other)).status,403);
+ await call('pro/admin/entitlements/2',{expires_at:null},'platform-test-token','PUT');
+ const view=await call('backups/'+backup.id,null,other);assert.equal(view.body.categories.length,1);assert.equal(view.body.categories[0].links.length,0);
  assert.equal(JSON.stringify(view.body).includes(token),false);assert.equal((await call('backups/run',{},other)).status,403);
 });
 test('backup integrity is checked; failed backups never purge trash; recovery can merge into deleted collections',async()=>{

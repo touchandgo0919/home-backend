@@ -1,5 +1,6 @@
 import { problem, sha } from './library.js';
-const TABLES=['tenants','tenant_tokens','categories','bookmarks','write_requests','tenant_entitlements','bookmark_tags','pro_link_checks','pro_link_check_usage','user_identities','tool_items'];
+import { requirePro } from './pro.js';
+const TABLES=['tenants','tenant_tokens','categories','bookmarks','write_requests','tenant_entitlements','bookmark_tags','pro_link_checks','pro_link_check_usage','user_identities','tool_items','promo_coupons','pro_orders','coupon_redemptions'];
 const RETENTION=35*86400;
 export async function createBackup(env){
  if(!env.HOME_BACKUPS)throw problem('Backup storage is not configured.',503);
@@ -23,6 +24,7 @@ export async function createBackup(env){
 }
 export async function backupRoutes(request,env,actor,path){
  if(path==='backups'&&request.method==='GET'){
+  await requirePro(env.DB,actor);
   const {results}=await env.DB.prepare('SELECT id,created_at,status FROM backup_runs WHERE created_at>? ORDER BY created_at DESC LIMIT 60').bind(Date.now()-RETENTION*1000).all();
   return {body:{data:results,retention_days:35,schedule:'Daily at 03:00 Asia/Shanghai'},status:200};
  }
@@ -31,6 +33,7 @@ export async function backupRoutes(request,env,actor,path){
   return {body:await createBackup(env),status:201};
  }
  if(path.startsWith('backups/')&&request.method==='GET'){
+  await requirePro(env.DB,actor);
   const id=path.split('/')[1];if(!/^[a-f0-9-]{36}$/.test(id))throw problem('Invalid backup ID.');
   const meta=await env.DB.prepare('SELECT object_key,checksum FROM backup_runs WHERE id=? AND status=? AND created_at>?').bind(id,'success',Date.now()-RETENTION*1000).first();
   if(!meta)throw problem('Backup unavailable or expired.',404);

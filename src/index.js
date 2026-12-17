@@ -12,6 +12,7 @@ import {
   TOKEN_HASH_PREFIX,
 } from "./auth.js";
 import { backupRoutes, scheduledBackup } from "./backups.js";
+import { billingRoutes, billingWebhookRoute } from "./billing.js";
 import { identityRoutes, linkedIdentityRoutes } from "./identities.js";
 import { library } from "./library.js";
 import { proRoutes } from "./pro.js";
@@ -518,10 +519,15 @@ export async function onRequest(context) {
     const identity = await identityRoutes(request, env, db, path, { getNavForTenant });
     if (identity) return json(identity.body, identity.status);
 
+    const webhook = await billingWebhookRoute(request, env, path);
+    if (webhook) return json(webhook.body, webhook.status);
+
     const actor = await requireActor(request, env, db);
     const tenantId = actor.tenant.id;
     const linked = await linkedIdentityRoutes(request, env, db, actor, path);
     if (linked) return json(linked.body, linked.status);
+    const billing = await billingRoutes(request, env, actor, path);
+    if (billing) return json(billing.body, billing.status);
     const pro = await proRoutes(request, env, actor, path);
     if (pro) return json(pro.body, pro.status);
     const backup = await backupRoutes(request, env, actor, path);

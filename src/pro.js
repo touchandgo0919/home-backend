@@ -25,13 +25,18 @@ const tagsOf = value => {
 };
 const rows = async statement => (await statement.all()).results;
 
-async function entitlement(db, actor) {
+export const PRO_PLANS = Object.freeze({
+  USD: { currency: 'USD', symbol: '$', base_amount: 990, duration_days: 365 },
+  CNY: { currency: 'CNY', symbol: '¥', base_amount: 6990, duration_days: 365 },
+});
+
+export async function entitlement(db, actor) {
   if (actor.role === 'platform') return { plan: 'pro', active: true, expires_at: null, source: 'platform_preview' };
   const grant = await db.prepare('SELECT plan, expires_at, source FROM tenant_entitlements WHERE tenant_id=?').bind(actor.tenant.id).first();
   const active = grant?.plan === 'pro' && (grant.expires_at === null || grant.expires_at > Date.now());
   return { plan: active ? 'pro' : 'free', active, expires_at: grant?.expires_at ?? null, source: active ? grant.source : null };
 }
-async function requirePro(db, actor) {
+export async function requirePro(db, actor) {
   if (!(await entitlement(db, actor)).active) throw problem('Pro access is required. Payments are not available yet.', 403);
 }
 
@@ -61,11 +66,12 @@ export async function proRoutes(request, env, actor, path) {
   const db = env.DB, tenant = actor.tenant.id, method = request.method.toUpperCase();
   const ok = (body, status = 200) => ({ body, status });
   if (method === 'GET' && path === 'pro/status') {
-    return ok({ ...await entitlement(db, actor), purchase_available: false,
-      features: ['tags', 'smart_filters', 'bulk_move', 'link_check', 'notes', 'tasks'] });
+    return ok({ ...await entitlement(db, actor), purchase_available: true,
+      pricing: PRO_PLANS,
+      features: ['link_check', 'backups', 'bluelock'] });
   }
   if (path === 'pro/items' || /^pro\/items\/\d+$/.test(path)) {
-    return toolItems(request, db, tenant, path, await entitlement(db, actor));
+    return toolItems(request, db, tenant, path);
   }
   if (path.startsWith('pro/admin/entitlements/')) {
     if (actor.role !== 'platform') throw problem('Platform administrator required.', 403);
@@ -104,7 +110,6 @@ export async function proRoutes(request, env, actor, path) {
       bookmarks: bookmarks.results.map(item => ({ ...item, tags: byBookmark.get(item.id) || [] })) });
   }
   if (method === 'PUT' && /^pro\/bookmarks\/\d+\/tags$/.test(path)) {
-    await requirePro(db, actor);
     const id = idOf(path.split('/')[2]), tags = tagsOf((await readBody(request)).tags);
     const item = await db.prepare('SELECT id FROM bookmarks WHERE id=? AND tenant_id=? AND deleted_at IS NULL').bind(id, tenant).first();
     if (!item) throw problem('Bookmark not found.', 404);
@@ -115,7 +120,6 @@ export async function proRoutes(request, env, actor, path) {
     return ok({ id, tags });
   }
   if (method === 'POST' && path === 'pro/bookmarks/tag') {
-    await requirePro(db, actor);
     const body = await readBody(request), ids = idsOf(body.ids), tag = tagsOf([body.tag])[0], payload = JSON.stringify(ids);
     if (!['add', 'remove'].includes(body.action)) throw problem('Tag action must be add or remove.');
     const found = await db.prepare(`SELECT COUNT(*) AS n FROM bookmarks b JOIN categories c ON c.id=b.category_id AND c.tenant_id=b.tenant_id
@@ -135,7 +139,6 @@ export async function proRoutes(request, env, actor, path) {
     return ok({ ok: true, action: body.action, count: ids.length, tag });
   }
   if (method === 'POST' && path === 'pro/bookmarks/move') {
-    await requirePro(db, actor);
     const body = await readBody(request), ids = idsOf(body.ids), target = idOf(body.category_id), payload = JSON.stringify(ids);
     const category = await db.prepare('SELECT id FROM categories WHERE id=? AND tenant_id=? AND deleted_at IS NULL').bind(target, tenant).first();
     if (!category) throw problem('Destination collection not found.', 404);

@@ -9,12 +9,14 @@ release. See the [production architecture](../docs/home-deployment-architecture.
 
 ## Safe backend release
 
-For the toolbox release, apply `migrations/0010_tool_items.sql` after the
-verified pre-release backup, before starting the updated API and scheduled
-backup code. Both read the new table. Deploy the frontend last.
-Notes and tasks share the navigation account. Pro is required for creation
-and editing. Viewing, downloading and deletion remain available after expiry.
-Full backups and per-account backup downloads include these records.
+For the toolbox and billing release, apply `migrations/0010_tool_items.sql` and
+`migrations/0011_pro_billing.sql` after the verified pre-release backup, before
+starting the updated API and scheduled backup code. Both read the new tables.
+Deploy the frontend last.
+Notes, tasks and bookmark organization (bulk move & tags) are free for all
+signed-in accounts. Link checking, automatic backups and BlueLock require Pro
+(fixed annual plan: $9.90 USD / ¥69.90 CNY per year, supporting 5%–100% OFF
+coupons in 5% steps). Full backups include notes, tasks, coupons and orders.
 The bookmark restore flow merges only collections and bookmarks.
 
 1. Take and validate a fresh backup with `systemctl start home-amd2-backup.service`.

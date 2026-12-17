@@ -16,6 +16,7 @@ export function setup() {
   sql.exec(readFileSync(new URL('../migrations/0008_pro_tools.sql', import.meta.url), 'utf8'));
   sql.exec(readFileSync(new URL('../migrations/0009_auth_hardening.sql', import.meta.url), 'utf8'));
   sql.exec(readFileSync(new URL('../migrations/0010_tool_items.sql', import.meta.url), 'utf8'));
+  sql.exec(readFileSync(new URL('../migrations/0011_pro_billing.sql', import.meta.url), 'utf8'));
   const db = {
     prepare(query) {
       let args = [];

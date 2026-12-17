@@ -11,16 +11,28 @@ function setupUser() {
   return context;
 }
 
-test('Pro mutations require a server-side entitlement and expiry is enforced', async () => {
-  const { call, sql } = setupUser();
+test('Pro endpoints (link check and backups) require a server-side entitlement and expiry is enforced', async () => {
+  const { call, env, sql } = setupUser();
+  const store = new Map(); env.HOME_BACKUPS = { put: async (key, value) => store.set(key, value), get: async key => store.get(key) };
+  const backup = await createBackup(env);
   assert.equal((await call('pro/status', null, user)).body.plan, 'free');
-  assert.equal((await call('pro/bookmarks/tag', { ids: [1], tag: 'Read', action: 'add' }, user)).status, 403);
+  assert.deepEqual((await call('pro/status', null, user)).body.features, ['link_check', 'backups', 'bluelock']);
+  assert.equal((await call('pro/links/check', { ids: [1] }, user)).status, 403);
+  assert.equal((await call('backups', null, user)).status, 403);
+  assert.equal((await call(`backups/${backup.id}`, null, user)).status, 403);
+  // Bookmark organization (tags and bulk move) is free for signed-in accounts.
+  assert.equal((await call('pro/bookmarks/tag', { ids: [1], tag: 'Read', action: 'add' }, user)).status, 200);
+  assert.equal((await call('pro/bookmarks/move', { ids: [1], category_id: 1 }, user)).status, 200);
   assert.equal((await call('pro/admin/entitlements/1', { expires_at: Date.now() + 86400000 }, user, 'PUT')).status, 403);
   assert.equal((await call('pro/admin/entitlements/1', { expires_at: Date.now() + 86400000 }, admin, 'PUT')).status, 200);
   assert.equal((await call('pro/status', null, user)).body.plan, 'pro');
+  assert.equal((await call('backups', null, user)).status, 200);
+  assert.equal((await call(`backups/${backup.id}`, null, user)).status, 200);
   sql.exec('UPDATE tenant_entitlements SET expires_at=1 WHERE tenant_id=1');
   assert.equal((await call('pro/status', null, user)).body.plan, 'free');
-  assert.equal((await call('pro/bookmarks/move', { ids: [1], category_id: 1 }, user)).status, 403);
+  assert.equal((await call('pro/links/check', { ids: [1] }, user)).status, 403);
+  assert.equal((await call('backups', null, user)).status, 403);
+  assert.equal((await call(`backups/${backup.id}`, null, user)).status, 403);
 });
 
 test('Pro bulk organization is tenant scoped and tags survive export, import and backup', async () => {

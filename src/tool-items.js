@@ -6,22 +6,20 @@ function validDate(value) {
   return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
 }
 
-export async function toolItems(request, db, tenant, path, access) {
+export async function toolItems(request, db, tenant, path) {
   const method = request.method;
   const id = path === 'pro/items' ? null : Number(path.split('/')[2]);
   if (id !== null && (!Number.isSafeInteger(id) || id < 1)) throw problem('Invalid ID.');
-  // Retain access to existing data, including export and deletion, after expiry.
   if (method === 'GET' && id === null) {
     const { results } = await db.prepare(`
       SELECT id,kind,content,bookmark_id,due_date,done,revision,updated_at
       FROM tool_items WHERE tenant_id=? ORDER BY updated_at DESC,id DESC
     `).bind(tenant).all();
-    return { status: 200, body: { active: access.active, items: results } };
+    return { status: 200, body: { active: true, items: results } };
   }
   const creating = method === 'POST' && id === null;
   const deleting = method === 'DELETE' && id !== null;
   if (!creating && !deleting && !(method === 'PUT' && id !== null)) throw problem('Method not allowed.', 405);
-  if (!deleting && !access.active) throw problem('Pro access is required.', 403);
 
   const body = await readBody(request);
   if (!creating && (!Number.isSafeInteger(body?.revision) || body.revision < 1)) throw problem('Invalid revision.');

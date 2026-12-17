@@ -17,6 +17,9 @@ const env = {
   PROXY_SHARED_SECRET: process.env.PROXY_SHARED_SECRET || "",
   GOOGLE_CLIENT_ID: process.env.GOOGLE_CLIENT_ID || "",
   CORS_ORIGIN: process.env.CORS_ORIGIN || "*",
+  STRIPE_SECRET_KEY: process.env.STRIPE_SECRET_KEY || "",
+  STRIPE_WEBHOOK_SECRET: process.env.STRIPE_WEBHOOK_SECRET || "",
+  SITE_ORIGIN: process.env.SITE_ORIGIN || "",
 };
 const host = process.env.HOME_BIND_HOST || "127.0.0.1";
 const port = Number(process.env.HOME_PORT || 8084);
