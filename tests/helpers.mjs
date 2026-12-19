@@ -1,8 +1,9 @@
-import { DatabaseSync } from 'node:sqlite';
+import { openDatabase } from '../local/db.mjs';
 import { readFileSync } from 'node:fs';
 import { onRequest } from '../src/index.js';
 export function setup() {
-  const sql = new DatabaseSync(':memory:');
+  const db = openDatabase(':memory:');
+  const sql = db.sqlite;
   sql.exec(`PRAGMA foreign_keys=ON;
     CREATE TABLE tenants (id INTEGER PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, admin_token TEXT NOT NULL, sort_order INTEGER DEFAULT 0, created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP);
     CREATE TABLE tenant_tokens (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL REFERENCES tenants(id) ON DELETE CASCADE, name TEXT NOT NULL, token TEXT NOT NULL UNIQUE, role TEXT NOT NULL CHECK(role IN ('admin','editor')), created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP);
@@ -20,22 +21,7 @@ export function setup() {
   sql.exec(readFileSync(new URL('../migrations/0012_creem.sql', import.meta.url), 'utf8'));
   sql.exec(readFileSync(new URL('../migrations/0013_late_checkout.sql', import.meta.url), 'utf8'));
   sql.exec(readFileSync(new URL('../migrations/0014_coupon_lifetime.sql', import.meta.url), 'utf8'));
-  const db = {
-    prepare(query) {
-      let args = [];
-      return {
-        bind(...values) { args = values; return this; },
-        async first() { return sql.prepare(query).get(...args) || null; },
-        async all() { return {results:sql.prepare(query).all(...args)}; },
-        async run() { if (/^\s*SELECT/i.test(query)) return {results:sql.prepare(query).all(...args)}; const result=sql.prepare(query).run(...args); return {meta:{last_row_id:Number(result.lastInsertRowid),changes:Number(result.changes)}}; },
-      };
-    },
-    async batch(statements) {
-      sql.exec('BEGIN');
-      try { const result=[]; for (const statement of statements) result.push(await statement.run()); sql.exec('COMMIT'); return result; }
-      catch (error) { sql.exec('ROLLBACK'); throw error; }
-    },
-  };
+  sql.exec(readFileSync(new URL('../migrations/0015_payment_guards.sql', import.meta.url), 'utf8'));
   const env = {DB:db,ADMIN_TOKEN:'platform-test-token',REGISTRATION_LIMITER:{async limit(){return {success:true};}}};
   const call = async (path, body, token, method, extraHeaders = {}) => {
     const request = new Request(`https://api.example/api/${path}`, {method:method || (body?'POST':'GET'),headers:{'content-type':'application/json','cf-connecting-ip':'192.0.2.1',...(token?{authorization:`Bearer ${token}`}:{}),...extraHeaders},...(body?{body:JSON.stringify(body)}:{})});

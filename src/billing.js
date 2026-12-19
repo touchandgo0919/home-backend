@@ -109,45 +109,36 @@ async function resolveCoupon(db, tenantId, rawCode, currency) {
   return coupon;
 }
 
-async function computeNewExpiry(db, tenantId, durationDays, now) {
-  const current = await db.prepare('SELECT plan, expires_at FROM tenant_entitlements WHERE tenant_id=?')
-    .bind(tenantId).first();
-  if (current?.plan === 'pro' && current.expires_at === null) return null;
-  const baseTime = current?.plan === 'pro' && current.expires_at > now ? current.expires_at : now;
-  return baseTime + durationDays * DAY_MS;
-}
-
-async function fulfillOrder(db, order, lifetime = false) {
-  if (order.status === 'paid') {
-    return { already_paid: true, order };
-  }
-  if (order.status !== 'pending') {
-    throw problem('只有待支付订单可以确认解锁。', 409);
-  }
+async function fulfillOrder(db, order, insert = null, lifetime = false) {
+  if (order.status === 'paid') return { already_paid: true, order };
+  if (order.status !== 'pending') throw problem('只有待支付订单可以确认解锁。', 409);
   const now = Date.now();
-  const nextExpiry = lifetime ? null : await computeNewExpiry(db, order.tenant_id, order.duration_days || ANNUAL_DAYS, now);
-  const statements = [
-    db.prepare(`UPDATE pro_orders SET status='paid',paid_at=?,entitlement_expires_at=?,updated_at=?
-      WHERE id=? AND status='pending'`)
-      .bind(now, nextExpiry, now, order.id),
-    db.prepare(`INSERT INTO tenant_entitlements(tenant_id,plan,expires_at,source,updated_at)
+  const nextExpiry = lifetime ? null : now + (order.duration_days || ANNUAL_DAYS) * DAY_MS;
+  const statements = insert ? [insert] : [];
+  statements.push(db.prepare(`UPDATE pro_orders SET status='paid',paid_at=?,entitlement_expires_at=?,updated_at=?
+    WHERE id=? AND status='pending'`).bind(now, nextExpiry, now, order.id));
+  if (order.provider === 'coupon') {
+    statements.push(db.prepare(`INSERT INTO tenant_entitlements(tenant_id,plan,expires_at,source,updated_at)
       SELECT ?,'pro',?,'manual',? WHERE changes()=1
       ON CONFLICT(tenant_id) DO UPDATE SET plan='pro',expires_at=excluded.expires_at,source='manual',updated_at=excluded.updated_at`)
-      .bind(order.tenant_id, nextExpiry, now)
-  ];
-
-  try {
-    await db.batch(statements);
-  } catch (error) {
-    if (/UNIQUE|CHECK/i.test(String(error.message))) {
-      throw problem('优惠码已被使用或达到上限，无法完成兑换。', 409);
-    }
-    throw error;
+      .bind(order.tenant_id, nextExpiry, now));
   }
-
+  await db.batch(statements);
   const updated = await db.prepare('SELECT * FROM pro_orders WHERE id=?').bind(order.id).first();
+  if (!updated) throw problem('权益期限已变更，请重新应用优惠码。', 409);
   if (updated.status !== 'paid') throw problem('订单状态已变化。', 409);
   return { already_paid: false, order: updated };
+}
+
+// Older deployments mirrored manual/Stripe orders into tenant_entitlements.
+// Never remove a subsequent admin grant, permanent voucher or other paid order.
+async function refundLegacy(db, order) {
+  await db.batch([
+    db.prepare(`UPDATE pro_orders SET status='refunded',updated_at=? WHERE id=? AND status='paid'`)
+      .bind(Date.now(), order.id),
+    db.prepare(`DELETE FROM tenant_entitlements WHERE changes()=1 AND tenant_id=? AND updated_at=?
+      AND expires_at=? AND expires_at IS NOT NULL`).bind(order.tenant_id, order.paid_at, order.entitlement_expires_at)
+  ]);
 }
 
 async function createStripeSession(env, order, origin) {
@@ -165,6 +156,7 @@ async function createStripeSession(env, order, origin) {
     order.coupon_code ? `Coupon ${order.coupon_code} (${order.discount_percent}% OFF)` : 'Link checker, 35-day automatic backups, and BlueLock'
   );
   form.set('metadata[order_id]', order.id);
+  form.set('payment_intent_data[metadata][order_id]', order.id);
   form.set('metadata[tenant_id]', String(order.tenant_id));
   if (order.coupon_code) form.set('metadata[coupon_code]', order.coupon_code);
 
@@ -260,12 +252,9 @@ export async function billingWebhookRoute(request, env, path) {
     const orderId = charge.metadata?.order_id;
     if (orderId) {
       const order = await db.prepare('SELECT * FROM pro_orders WHERE id=?').bind(orderId).first();
-      if (order?.provider === 'stripe' && order.status === 'paid') {
-        const now = Date.now();
-        await db.batch([
-          db.prepare("UPDATE pro_orders SET status='refunded',updated_at=? WHERE id=?").bind(now, order.id),
-          db.prepare('DELETE FROM tenant_entitlements WHERE tenant_id=?').bind(order.tenant_id),
-        ]);
+      if (order?.provider === 'stripe' && order.status === 'paid' && charge.refunded === true &&
+          charge.amount_refunded === order.final_amount && charge.currency?.toUpperCase() === order.currency) {
+        await refundLegacy(db, order);
       }
     }
   }
@@ -316,7 +305,8 @@ export async function billingRoutes(request, env, actor, path) {
   }
   if (path.startsWith('billing/orders') || ['billing/quote', 'billing/checkout'].includes(path) || path.startsWith('billing/admin/')) {
     await db.prepare(`UPDATE pro_orders SET status='expired',checkout_url=NULL WHERE status='pending'
-      AND reserved_until IS NOT NULL AND reserved_until<=?`).bind(Date.now()).run();
+      AND (reserved_until<=? OR (provider='creem' AND provider_session_id IS NULL AND created_at<=?))`)
+      .bind(Date.now(), Date.now() - 90000).run();
   }
   if (method === 'POST' && path === 'billing/quote') {
     const body = await readBody(request);
@@ -362,7 +352,7 @@ export async function billingRoutes(request, env, actor, path) {
       throw problem('Pro 已生效，无需重复订阅。', 409);
     }
     const pending = await db.prepare(`SELECT * FROM pro_orders WHERE tenant_id=? AND status='pending'
-      AND (provider='creem' OR ?='creem') LIMIT 1`).bind(tenantId, provider).first();
+      LIMIT 1`).bind(tenantId).first();
     if (pending) {
       if (pending.provider === provider && pending.plan === orderPlan && pending.coupon_id === (coupon?.id ?? null) &&
           pending.final_amount === pricing.final_amount && pending.checkout_url) {
@@ -370,31 +360,38 @@ export async function billingRoutes(request, env, actor, path) {
       }
       throw problem('已有待支付订单，请先处理或等待订单过期。', 409);
     }
-    const reservedUntil = provider === 'creem' ? now + 30 * 60000 : provider === 'stripe' ? null : now + DAY_MS;
+    const reservedUntil = provider === 'creem' ? now + 30 * 60000 : now + DAY_MS;
     try {
-      await db.prepare(`INSERT INTO pro_orders(
+      const insert = db.prepare(`INSERT INTO pro_orders(
         id,tenant_id,plan,duration_days,currency,base_amount,discount_percent,final_amount,
         coupon_id,coupon_code,provider,status,created_at,updated_at,reserved_until
-      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?)`).bind(
+      ) SELECT ?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?
+        WHERE ? IS NULL OR EXISTS(SELECT 1 FROM promo_coupons WHERE id=? AND lifetime=?)
+      `).bind(
         orderId, tenantId, orderPlan, plan.duration_days, currency, pricing.base_amount,
         pricing.discount_percent, pricing.final_amount, coupon?.id ?? null, coupon?.code ?? null,
-        provider, now, now, reservedUntil
-      ).run();
+        provider, now, now, reservedUntil, coupon?.id ?? null, coupon?.id ?? null, coupon?.lifetime ?? 0
+      );
+      if (isInstantFree) {
+        const order = { id: orderId, tenant_id: tenantId, provider, status: 'pending', duration_days: plan.duration_days };
+        const fulfilled = await fulfillOrder(db, order, insert, coupon.lifetime === 1);
+        return ok({
+          unlocked: true,
+          order: coupon.lifetime ? { ...fulfilled.order, duration_days: null } : fulfilled.order,
+          entitlement: await entitlement(db, actor),
+        }, 201);
+      }
+      if (!(await insert.run()).meta.changes) throw problem('权益期限已变更，请重新应用优惠码。', 409);
     } catch (error) {
+      if (/pro already active/i.test(error.message)) throw problem('Pro 已生效，无需重复订阅。', 409);
+      if (/pending order exists|UNIQUE constraint failed: pro_orders.tenant_id/i.test(error.message)) {
+        throw problem('已有待支付订单，请先处理或等待订单过期。', 409);
+      }
       if (/coupon unavailable/i.test(error.message)) throw problem('优惠码名额已用完或已被待支付订单占用。', 409);
       throw error;
     }
 
     const created = await db.prepare('SELECT * FROM pro_orders WHERE id=?').bind(orderId).first();
-
-    if (isInstantFree) {
-      const fulfilled = await fulfillOrder(db, created, coupon.lifetime === 1);
-      return ok({
-        unlocked: true,
-        order: coupon.lifetime ? { ...fulfilled.order, duration_days: null } : fulfilled.order,
-        entitlement: await entitlement(db, actor),
-      }, 201);
-    }
 
     if (provider === 'creem') {
       try {
@@ -414,7 +411,10 @@ export async function billingRoutes(request, env, actor, path) {
           return 'https://home.zhaoyouning.com';
         }
       })();
-      const session = await createStripeSession(env, created, requestOrigin);
+      const session = await createStripeSession(env, created, requestOrigin).catch(async error => {
+        await db.prepare("UPDATE pro_orders SET status='canceled' WHERE id=? AND status='pending'").bind(orderId).run();
+        throw error;
+      });
       await db.prepare('UPDATE pro_orders SET provider_session_id=?,updated_at=? WHERE id=?')
         .bind(session.id, Date.now(), orderId).run();
       return ok({
@@ -430,7 +430,7 @@ export async function billingRoutes(request, env, actor, path) {
   if (method === 'GET' && path === 'billing/orders') {
     const { results } = await db.prepare(`SELECT id,plan,currency,base_amount,discount_percent,final_amount,
       coupon_code,provider,status,reserved_until,paid_at,entitlement_expires_at,created_at
-      FROM pro_orders WHERE tenant_id=? ORDER BY created_at DESC LIMIT 30`).bind(tenantId).all();
+      FROM pro_orders WHERE tenant_id=? AND status IN ('pending','paid') ORDER BY (status='pending') DESC,created_at DESC LIMIT 30`).bind(tenantId).all();
     return ok({ data: results, server_time: Date.now(), entitlement: await entitlement(db, actor) });
   }
 
@@ -441,7 +441,9 @@ export async function billingRoutes(request, env, actor, path) {
       coupon_code,provider,status,reserved_until,paid_at,entitlement_expires_at,created_at
       FROM pro_orders WHERE id=? AND tenant_id=?`).bind(Date.now(), id, tenantId).first();
     if (!order) throw problem('Order not found.', 404);
-    return ok({ order, entitlement: await entitlement(db, actor) });
+    const access = await entitlement(db, actor);
+    if (access.active) order.checkout_url = null;
+    return ok({ order, entitlement: access });
   }
 
   if (method === 'POST' && /^billing\/orders\/[A-Z0-9-]+\/cancel$/i.test(path)) {
@@ -538,11 +540,7 @@ export async function billingRoutes(request, env, actor, path) {
       if (!order) throw problem('订单不存在。', 404);
       if (order.provider !== 'manual') throw problem('仅允许手动处理人工收款订单。', 409);
       if (order.status !== 'paid') throw problem('只有已支付订单可以退款。', 409);
-      const now = Date.now();
-      await db.batch([
-        db.prepare("UPDATE pro_orders SET status='refunded',updated_at=? WHERE id=?").bind(now, order.id),
-        db.prepare('DELETE FROM tenant_entitlements WHERE tenant_id=?').bind(order.tenant_id),
-      ]);
+      await refundLegacy(db, order);
       return ok({ ok: true });
     }
 

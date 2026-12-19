@@ -10,7 +10,8 @@ release. See the [production architecture](../docs/home-deployment-architecture.
 ## Safe backend release
 
 For the toolbox and billing release, apply `migrations/0010_tool_items.sql` and
-`migrations/0011_pro_billing.sql`, then `migrations/0012_creem.sql` then `migrations/0013_late_checkout.sql` and `migrations/0014_coupon_lifetime.sql` once after the verified pre-release backup, before
+`migrations/0011_pro_billing.sql`, then `migrations/0012_creem.sql` then `migrations/0013_late_checkout.sql`,
+`migrations/0014_coupon_lifetime.sql` and `migrations/0015_payment_guards.sql` once after the verified pre-release backup, before
 starting the updated API and scheduled backup code. Both read the new tables.
 Deploy the frontend last.
 Notes, tasks and bookmark organization (bulk move & tags) are free for all
@@ -30,7 +31,10 @@ and withdraws the checkout-specific discount. An already open Creem tab may stil
 accept payment. Honor verified late payments without consuming a replacement
 order's coupon slot. Existing manual orders retain their handling.
 Platform and tenant administrators have free access. Only platform administrators
-can manage coupons. Process Creem refunds through Creem.
+can manage coupons. Process Creem refunds through Creem. A full refund (including
+multiple successful partial refunds) revokes only its own transaction. The
+original coupon stays redeemed. Refund IDs and payment periods are backed up.
+An active grant or a pending order prevents another checkout for the same tenant.
 
 The bookmark restore flow merges only collections and bookmarks.
 

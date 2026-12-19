@@ -173,3 +173,42 @@ test('only explicitly lifetime full discounts grant permanent access, independen
   assert.equal(status.body.expires_at, null);
   assert.equal(sql.prepare('SELECT redeemed_count FROM promo_coupons').get().redeemed_count, 1);
 });
+
+test('a failed voucher grant leaves no order, redemption or reservation and can be retried', async () => {
+  const { call, sql } = setup();
+  const buyer = (await call('auth/register', { name:'Buyer', registration_key:'c'.repeat(64) })).body.token;
+  await call('billing/admin/coupons', { code:'ATOMIC', discount_percent:100, max_redemptions:1 }, admin);
+  sql.exec("CREATE TRIGGER fail_grant BEFORE INSERT ON tenant_entitlements BEGIN SELECT RAISE(ABORT,'grant failed'); END");
+  const buy = () => call('billing/checkout', { coupon_code:'ATOMIC' }, buyer);
+  assert.equal((await buy()).status, 500);
+  for (const table of ['coupon_redemptions','pro_orders','tenant_entitlements']) {
+    assert.equal(sql.prepare('SELECT count(*) n FROM '+table).get().n, 0);
+  }
+  assert.equal(sql.prepare('SELECT redeemed_count FROM promo_coupons').get().redeemed_count, 0);
+  sql.exec('DROP TRIGGER fail_grant');
+  assert.equal((await buy()).status, 201);
+});
+
+test('two simultaneous free codes cannot consume two slots on a single account', async () => {
+  const { call, sql } = setup();
+  const buyer = (await call('auth/register',{name:'Buyer', registration_key:'c'.repeat(64)})).body.token;
+  const codes = ['ONE100','TWO100'];
+  for (const code of codes) await call('billing/admin/coupons',{code,discount_percent:100},admin);
+  const results = await Promise.all(codes.map(coupon_code=>call('billing/checkout',{coupon_code},buyer)));
+  assert.deepEqual(results.map(x=>x.status).sort(),[201,409]);
+  assert.equal(sql.prepare('SELECT sum(redeemed_count) n FROM promo_coupons').get().n,1);
+  assert.equal(sql.prepare('SELECT count(*) n FROM pro_orders').get().n,1);
+});
+
+test('refunding a legacy order leaves a later permanent grant and protected APIs intact', async () => {
+  const { call, sql } = setup();
+  const buyer = (await call('auth/register',{name:'Buyer',registration_key:'c'.repeat(64)})).body.token;
+  sql.exec("INSERT INTO pro_orders(id,tenant_id,currency,base_amount,final_amount,provider,status,created_at,updated_at) VALUES('PRO-A',2,'USD',999,999,'manual','pending',1,1)");
+  assert.equal((await call('billing/admin/orders/PRO-A/confirm',{},admin)).status,200);
+  await call('pro/admin/entitlements/2',{expires_at:null},admin,'PUT');
+  assert.equal((await call('billing/admin/orders/PRO-A/refund',{},admin)).status,200);
+  const access = (await call('pro/status',null,buyer)).body;
+  assert.equal(access.active,true);
+  assert.equal(access.expires_at,null);
+  assert.equal((await call('backups',null,buyer)).status,200);
+});

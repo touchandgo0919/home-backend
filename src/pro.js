@@ -34,10 +34,16 @@ export const isAdmin = actor => ['platform', 'admin'].includes(actor.role);
 export async function entitlement(db, actor) {
   if (isAdmin(actor)) return { plan: 'pro', active: true, expires_at: null, source: 'admin' };
   const grant = await db.prepare('SELECT plan, expires_at, source FROM tenant_entitlements WHERE tenant_id=?').bind(actor.tenant.id).first();
-  const payment = await db.prepare(`SELECT MAX(p.expires_at) AS expiry FROM creem_payments p
-    JOIN pro_orders o ON o.id=p.order_id WHERE o.tenant_id=? AND p.refunded=0`).bind(actor.tenant.id).first();
-  if (payment.expiry > Date.now() && !(grant?.plan === 'pro' && (grant.expires_at === null || grant.expires_at >= payment.expiry))) {
-    return { plan: 'pro', active: true, expires_at: payment.expiry, source: 'creem' };
+  // Paid legacy orders are independent of administrator grants and free vouchers.
+  const payment = await db.prepare(`SELECT expires_at AS expiry, source FROM (
+    SELECT p.expires_at, 'creem' AS source FROM creem_payments p JOIN pro_orders o ON o.id=p.order_id
+      WHERE o.tenant_id=? AND o.status='paid' AND p.refunded=0
+    UNION ALL
+    SELECT entitlement_expires_at, provider FROM pro_orders WHERE tenant_id=? AND status='paid'
+      AND provider IN ('manual','stripe')
+  ) ORDER BY expires_at DESC LIMIT 1`).bind(actor.tenant.id, actor.tenant.id).first();
+  if (payment?.expiry > Date.now() && !(grant?.plan === 'pro' && (grant.expires_at === null || grant.expires_at >= payment.expiry))) {
+    return { plan: 'pro', active: true, expires_at: payment.expiry, source: payment.source };
   }
   const active = grant?.plan === 'pro' && (grant.expires_at === null || grant.expires_at > Date.now());
   return { plan: active ? 'pro' : 'free', active, expires_at: grant?.expires_at ?? null, source: active ? grant.source : null };

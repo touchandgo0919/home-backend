@@ -10,7 +10,7 @@ export const creemEnabled = env => Boolean(env.CREEM_API_KEY && env.CREEM_WEBHOO
 async function api(env, path, body, method = body ? 'POST' : 'GET') {
   try {
     const response = await (env.CREEM_FETCH || fetch)('https://api.creem.io/v1/' + path, {
-      method, redirect: 'error', signal: AbortSignal.timeout(12000),
+      method, redirect: 'error', signal: AbortSignal.timeout(method === 'DELETE' ? 3500 : 8000),
       headers: { 'x-api-key': env.CREEM_API_KEY, 'Content-Type': 'application/json' },
       body: body && JSON.stringify(body),
     });
@@ -61,14 +61,24 @@ export async function createCreemCheckout(env, order) {
     discountId = discount.id;
     body.discount_code = code;
   }
-  const session = await api(env, 'checkouts', body);
-  if (!session.id || !/^https:\/\/(www\.)?creem\.io\//.test(session.checkout_url)) {
-    throw problem('Invalid Creem checkout.', 502);
+  try {
+    const session = await api(env, 'checkouts', body);
+    if (!session.id || !/^https:\/\/(www\.)?creem\.io\//.test(session.checkout_url)) {
+      throw problem('Invalid Creem checkout.', 502);
+    }
+    const saved = await env.DB.prepare(`UPDATE pro_orders SET provider_session_id=?,discount_id=?,checkout_url=?,updated_at=?
+      WHERE id=? AND status='pending' AND reserved_until>?`)
+      .bind(session.id, discountId, session.checkout_url, Date.now(), order.id, Date.now()).run();
+    if (!saved.meta.changes) throw problem('订单状态已变化。', 409);
+    return session.checkout_url;
+  } catch (error) {
+    if (discountId) {
+      await withdrawDiscount(env, { ...order, discount_id: discountId }).catch(() => {
+        console.warn('Unused checkout discount will expire automatically', order.id);
+      });
+    }
+    throw error;
   }
-  const saved = await env.DB.prepare(`UPDATE pro_orders SET provider_session_id=?,discount_id=?,checkout_url=?,updated_at=?
-    WHERE id=? AND status='pending'`).bind(session.id, discountId, session.checkout_url, Date.now(), order.id).run();
-  if (!saved.meta.changes) throw problem('订单状态已变化。', 409);
-  return session.checkout_url;
 }
 
 function recalculate(db, key, byTransaction = false) {
@@ -81,43 +91,56 @@ function recalculate(db, key, byTransaction = false) {
 }
 
 async function recordPayment(db, order, subscription, transaction, expiry, fullPrice = false) {
-  if (!transaction || (!subscription && order.plan !== 'pro_pass') || !Number.isSafeInteger(expiry) || expiry <= 0) {
+  if (typeof transaction !== 'string' || !transaction || (!subscription && order.plan !== 'pro_pass') || !Number.isSafeInteger(expiry) || expiry <= 0) {
     throw problem('Missing payment details.', 400);
   }
   const now = Date.now();
   await db.batch([
     ...(fullPrice ? [db.prepare(`UPDATE pro_orders SET final_amount=base_amount,discount_percent=0,
-      coupon_id=NULL,coupon_code=NULL,discount_id=NULL WHERE id=? AND status IN ('expired','canceled')`).bind(order.id)] : []),
+      coupon_id=NULL,coupon_code=NULL,discount_id=NULL WHERE id=? AND status IN ('pending','expired','canceled')`).bind(order.id)] : []),
     db.prepare(`INSERT INTO creem_payments(id,order_id,expires_at) VALUES(?,?,?)
       ON CONFLICT(id) DO UPDATE SET order_id=excluded.order_id,expires_at=excluded.expires_at
       WHERE creem_payments.order_id IS NULL`).bind(transaction, order.id, expiry),
     db.prepare(`UPDATE pro_orders SET subscription_id=?,paid_at=COALESCE(paid_at,?),checkout_url=NULL
-      WHERE id=? AND (subscription_id IS NULL OR subscription_id=?)`).bind(subscription, now, order.id, subscription),
+      WHERE id=?`).bind(subscription, now, order.id),
+    // Account for the first paid receipt even when its refund arrived first.
+    // Recalculate in this same transaction, so a refunded grant is never visible.
+    db.prepare(`UPDATE pro_orders SET status='paid',updated_at=?
+      WHERE id=? AND coupon_id IS NOT NULL AND status IN ('pending','canceled','expired')`).bind(now, order.id),
     recalculate(db, order.id),
-  ]);
+  ]).catch(error => {
+    if (/payment binding conflict|UNIQUE constraint failed: pro_orders.subscription_id/i.test(error.message)) {
+      throw problem('Conflicting Creem payment.', 409);
+    }
+    throw error;
+  });
 }
 
 async function complete(db, checkout) {
   const order = await db.prepare("SELECT * FROM pro_orders WHERE provider='creem' AND provider_session_id=?")
     .bind(checkout.id || '').first();
   if (!order) {
-    if (checkout.metadata?.order_id?.startsWith('PRO-')) throw problem('Checkout pending.', 503);
+    const ref = checkout.metadata?.order_id || checkout.request_id;
+    if (typeof ref === 'string' && ref.startsWith('PRO-') &&
+        await db.prepare("SELECT 1 FROM pro_orders WHERE id=? AND provider='creem' AND provider_session_id IS NULL AND status='pending'")
+          .bind(ref).first()) throw problem('Checkout pending.', 503);
     return; // Unrelated payment link in the same store.
   }
   const receipt = checkout.order, sub = checkout.subscription;
   const pass = order.plan === 'pro_pass';
   const productId = pass ? PASS : PRODUCT;
-  // A previously opened checkout may still settle after cancellation. Accept
-  // only a verified receipt at the quoted price or the original full price.
-  const late = ['expired', 'canceled'].includes(order.status);
-  const fullPrice = late && order.discount_id && !receipt?.discount && !checkout.discount &&
+  // A discount can be removed at checkout or expire before settlement.
+  // A signed, undiscounted base-price payment must not consume a coupon.
+  const fullPrice = !order.paid_at && order.discount_id && !receipt?.discount && !checkout.discount &&
     !receipt?.discount_amount && receipt?.amount_paid === order.base_amount;
   const amount = fullPrice ? order.base_amount : order.final_amount;
-  if ((checkout.request_id || checkout.metadata?.order_id) !== order.id ||
+  if ((checkout.status && checkout.status !== 'completed') ||
+      (checkout.request_id || checkout.metadata?.order_id) !== order.id ||
       (checkout.metadata?.order_id && checkout.metadata.order_id !== order.id) ||
       id(checkout.product) !== productId || id(receipt?.product) !== productId ||
       receipt.status !== 'paid' || receipt.currency !== order.currency ||
       receipt.amount !== order.base_amount || (receipt.discount_amount ?? 0) !== order.base_amount - amount ||
+      (receipt.discount && checkout.discount && id(receipt.discount) !== id(checkout.discount)) ||
       (id(receipt.discount) ?? id(checkout.discount) ?? null) !== (fullPrice ? null : order.discount_id) ||
       receipt.amount_paid !== amount || receipt.amount_due !== receipt.amount_paid ||
       (pass ? Boolean(sub) : !sub?.id || id(sub.product) !== PRODUCT || (order.subscription_id && sub.id !== order.subscription_id))) {
@@ -138,23 +161,43 @@ async function renew(db, sub) {
     return;
   }
   const tx = sub.last_transaction;
-  if (id(sub.product) !== PRODUCT || tx?.status !== 'paid' || id(tx.subscription) !== sub.id ||
+  if (order.plan !== 'pro_annual' || id(sub.product) !== PRODUCT ||
+      (sub.metadata?.order_id && sub.metadata.order_id !== order.id) ||
+      (sub.last_transaction_id && sub.last_transaction_id !== tx?.id) ||
+      tx?.status !== 'paid' || id(tx.subscription) !== sub.id ||
       !tx.id || !(tx.amount_paid > 0)) throw problem('Invalid renewal.', 400);
   if (await db.prepare('SELECT 1 FROM creem_payments WHERE id=? AND order_id=?').bind(tx.id, order.id).first()) return;
   if (tx.currency !== order.currency || tx.amount_paid !== order.base_amount) throw problem('Renewal price mismatch.', 400);
-  await recordPayment(db, order, sub.id, tx.id, Date.parse(sub.current_period_end_date));
+  const expiry = tx.period_end ?? Date.parse(sub.current_period_end_date);
+  await recordPayment(db, order, sub.id, tx.id, expiry);
 }
 
 async function refund(db, refund) {
   const tx = refund.transaction;
-  if (refund.status !== 'succeeded' || !tx?.id || !(tx.amount_paid > 0) ||
-      Math.max(tx.refunded_amount || 0, refund.refund_amount || 0) < tx.amount_paid) return;
-  // Keep a tombstone even if the refund arrived before the paid notification.
-  await db.batch([
-    db.prepare(`INSERT INTO creem_payments(id,refunded) VALUES(?,1)
-      ON CONFLICT(id) DO UPDATE SET refunded=1`).bind(tx.id),
-    recalculate(db, tx.id, true),
-  ]);
+  if (refund.status !== 'succeeded') return;
+  if (typeof tx?.id !== 'string' || !tx.id || !Number.isSafeInteger(tx.amount_paid) || tx.amount_paid <= 0 ||
+      (refund.refund_currency && tx.currency && refund.refund_currency !== tx.currency)) {
+    throw problem('Invalid Creem refund.', 400);
+  }
+  const amount = refund.refund_amount ?? 0;
+  const cumulative = tx.refunded_amount ?? 0;
+  if ((refund.id != null && typeof refund.id !== 'string') ||
+      ![amount, cumulative].every(n => Number.isSafeInteger(n) && n >= 0)) {
+    throw problem('Invalid Creem refund amount.', 400);
+  }
+  const statements = [];
+  if (refund.id && amount) {
+    statements.push(db.prepare(`INSERT INTO creem_refunds(id,transaction_id,amount)
+      VALUES(?,?,?) ON CONFLICT(id) DO NOTHING`).bind(refund.id, tx.id, amount));
+  }
+  // A full refund may arrive first. A tombstone prevents subsequent activation.
+  statements.push(
+    db.prepare(`INSERT INTO creem_payments(id,refunded)
+      SELECT ?,1 WHERE MAX(?,COALESCE((SELECT SUM(amount) FROM creem_refunds WHERE transaction_id=?),0))>=?
+      ON CONFLICT(id) DO UPDATE SET refunded=1`).bind(tx.id, Math.max(amount, cumulative), tx.id, tx.amount_paid),
+    recalculate(db, tx.id, true)
+  );
+  await db.batch(statements);
 }
 
 export async function creemWebhook(request, env) {
