@@ -65,7 +65,7 @@ test('Creem first year, coupon reservation, webhook retries, renewal, isolated r
   assert.equal((await checkout(second)).status,409);
   assert.equal((await call('billing/admin/coupons/'+coupon.id,null,admin,'DELETE')).status,409);
   assert.equal((await call('billing/admin/orders/'+order.id+'/confirm',{},admin)).status,409);
-  assert.equal((await call('billing/orders/'+order.id+'/cancel',{},buyer)).status,409);
+  assert.equal((await call('billing/orders/'+order.id+'/cancel',{},second)).status,404);
   await call('billing/admin/coupons/'+coupon.id,{active:0},admin,'PUT');
   const receipt = {status:'paid',amount:999,currency:'USD',amount_paid:799,amount_due:799,discount_amount:200,discount:'dis_1',product:product.id,transaction:'tx_1'};
   const event = {id:'ch_1',request_id:order.id,product,subscription:sub,order:receipt};
@@ -75,6 +75,7 @@ test('Creem first year, coupon reservation, webhook retries, renewal, isolated r
   }
   assert.equal((await call('pro/status',null,buyer)).body.active,false);
   for(let i=0;i<2;i++) assert.equal((await hook('checkout.completed',event)).status,200);
+  assert.equal((await call('billing/orders/'+order.id+'/cancel',{},buyer)).status,409);
   assert.equal((await call('pro/status',null,buyer)).body.expires_at,expiry);
   assert.equal((await call('pro/status',null,second)).body.active,false);
   assert.equal(sql.prepare('SELECT redeemed_count FROM promo_coupons').get().redeemed_count,1);
@@ -126,4 +127,99 @@ test('refund before checkout cannot be replayed to activate a subscription',asyn
   const event = {id:'ch_1',request_id:order.id,product,subscription,order:receipt};
   assert.equal((await hook('checkout.completed',event)).status,200);
   assert.equal((await call('pro/status',null,buyer)).body.active,false);
+});
+
+const passProduct = {...product,id:'prod_6ysVfysAbK0bvDixxKJjTq',billing_type:'onetime',billing_period:'once'};
+async function passFixture() {
+  const ctx = await fixture();
+  const calls = [];
+  let serial = 0;
+  ctx.env.CREEM_FETCH = async (url,options)=>{
+    const body = options.body && JSON.parse(options.body);
+    calls.push({url,method:options.method,body});
+    if (options.method === 'DELETE') return new Response(null,{status:204});
+    if (url.includes('products?')) return Response.json(passProduct);
+    if (url.endsWith('/discounts')) return Response.json({id:'dis_'+(serial+1)});
+    return Response.json({id:'ch_'+(++serial),checkout_url:'https://www.creem.io/checkout/'+serial});
+  };
+  const buy = (user=ctx.buyer)=>ctx.call('billing/checkout',{plan:'pro_pass',currency:'USD',coupon_code:'SAVE20'},user);
+  const cancel = (order,user=ctx.buyer)=>ctx.call('billing/orders/'+order.id+'/cancel',{},user);
+  const settle = (order,i=1,override={})=>ctx.hook('checkout.completed',{
+    id:'ch_'+i,request_id:order.id,product:passProduct,
+    order:{product:passProduct.id,transaction:'tran_'+i,status:'paid',currency:'USD',amount:999,
+      amount_due:799,amount_paid:799,discount_amount:200,discount:'dis_'+i,...override}
+  });
+  return {...ctx,calls,buy,cancel,settle};
+}
+
+test('annual pass uses a separate product, no subscription, one 365-day grant and idempotent refund',async()=>{
+  const {buy,settle,calls,hook,call,buyer,checkout}=await passFixture();
+  const start = Date.now();
+  const {body:{order}}=await buy();
+  assert.equal(order.plan,'pro_pass');
+  assert.deepEqual(calls[1].body.applies_to_products,[passProduct.id]);
+  assert.equal(calls[2].body.product_id,passProduct.id);
+  assert.equal((await checkout()).status,409);
+  assert.equal((await settle(order,1,{product:product.id})).status,400);
+  assert.equal((await settle(order)).status,200);
+  const access=async()=>(await call('pro/status',null,buyer)).body;
+  const expiry=(await access()).expires_at;
+  assert.ok(expiry>=start+365*86400000 && expiry<=Date.now()+365*86400000);
+  await settle(order);
+  assert.equal((await access()).expires_at,expiry);
+  assert.equal((await call('billing/checkout',{plan:'pro_pass'},buyer)).status,409);
+  await hook('refund.created',{status:'succeeded',refund_amount:799,transaction:{id:'tran_1',amount_paid:799}});
+  await settle(order);
+  assert.equal((await access()).active,false);
+});
+
+test('cancel revokes private discount, releases slot and preserves late settlement without double redemption',async()=>{
+  const {buy,cancel,settle,calls,sql,second,buyer,call}=await passFixture();
+  const {body:{order}}=await buy();
+  assert.equal((await cancel(order,second)).status,404);
+  assert.equal((await cancel(order)).status,200);
+  assert.equal((await cancel(order)).status,200);
+  assert.equal(calls.length,4);
+  assert.equal(calls[3].method,'DELETE');
+  assert.ok(calls[3].url.endsWith('/discounts/dis_1/delete'));
+  const canceled=(await call('billing/orders/'+order.id,null,buyer)).body.order;
+  assert.equal(canceled.status,'canceled');
+  assert.equal(canceled.checkout_url,null);
+  const next=(await buy(second)).body.order;
+  assert.equal((await settle(order)).status,200);
+  assert.equal((await settle(next,2)).status,200);
+  for(const user of [buyer,second]) assert.equal((await call('pro/status',null,user)).body.active,true);
+  assert.equal(sql.prepare('SELECT redeemed_count FROM promo_coupons').get().redeemed_count,1);
+});
+
+test('verified full-price late receipt after cancellation is granted without spending the coupon',async()=>{
+  const {buy,cancel,settle,sql}=await passFixture();
+  const {body:{order}}=await buy();
+  await cancel(order);
+  assert.equal((await settle(order,1,{amount_due:999,amount_paid:999,discount_amount:0,discount:null})).status,200);
+  assert.equal(sql.prepare('SELECT final_amount FROM pro_orders').get().final_amount,999);
+  assert.equal(sql.prepare('SELECT redeemed_count FROM promo_coupons').get().redeemed_count,0);
+});
+
+test('an ordinary subscription can be canceled before payment, invalid products and CNY are rejected',async()=>{
+  const {call,buyer}=await fixture();
+  const first=await call('billing/checkout',{plan:'pro_annual'},buyer);
+  assert.equal(first.status,201);
+  assert.equal((await call('billing/orders/'+first.body.order.id+'/cancel',{},buyer)).status,200);
+  assert.equal((await call('billing/checkout',{plan:'unknown'},buyer)).status,400);
+  assert.equal((await call('billing/checkout',{currency:'CNY'},buyer)).status,400);
+});
+
+test('only the platform can cancel across accounts, a failed withdrawal keeps the order pending', async()=>{
+  const {buy,env,call,second,sql}=await passFixture();
+  const {body:{order}}=await buy();
+  const cancel = actor => call('billing/admin/orders/'+order.id+'/cancel',{},actor);
+  assert.equal((await cancel(second)).status,403);
+  const provider=env.CREEM_FETCH;
+  env.CREEM_FETCH=async()=>new Response(null,{status:503});
+  assert.equal((await cancel(admin)).status,502);
+  assert.equal(sql.prepare('SELECT status FROM pro_orders').get().status,'pending');
+  env.CREEM_FETCH=provider;
+  assert.equal((await cancel(admin)).status,200);
+  assert.equal(sql.prepare('SELECT status FROM pro_orders').get().status,'canceled');
 });

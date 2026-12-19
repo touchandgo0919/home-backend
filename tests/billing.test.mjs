@@ -32,9 +32,8 @@ test('coupon management enforces 5-100% step-5% discounts and admin-only access'
   assert.equal(quoteUsd.body.instant_unlock, false);
 
   const quoteCny = await call('billing/quote', { currency: 'CNY', coupon_code: 'LAUNCH20' }, user);
-  assert.equal(quoteCny.status, 200);
-  assert.equal(quoteCny.body.base_amount, 6990);
-  assert.equal(quoteCny.body.final_amount, 5592);
+  assert.equal(quoteCny.status, 400);
+  assert.equal((await call('billing/checkout', {currency:'CNY'}, user)).status, 400);
 
   // Update discount to 35% (step 5%) works; 33% rejected.
   const id = created.body.coupon.id;
@@ -57,12 +56,12 @@ test('100% off coupon instantly unlocks Pro for 365 days and enforces single-use
     max_redemptions: 1,
   }, admin);
 
-  const quote = await call('billing/quote', { currency: 'CNY', coupon_code: 'FREE100' }, userA);
+  const quote = await call('billing/quote', { currency: 'USD', coupon_code: 'FREE100' }, userA);
   assert.equal(quote.status, 200);
   assert.equal(quote.body.final_amount, 0);
   assert.equal(quote.body.instant_unlock, true);
 
-  const checkout = await call('billing/checkout', { currency: 'CNY', coupon_code: 'FREE100' }, userA);
+  const checkout = await call('billing/checkout', { currency: 'USD', coupon_code: 'FREE100' }, userA);
   assert.equal(checkout.status, 201);
   assert.equal(checkout.body.unlocked, true);
   assert.equal(checkout.body.order.status, 'paid');
@@ -74,26 +73,18 @@ test('100% off coupon instantly unlocks Pro for 365 days and enforces single-use
   assert.equal((await call('backups', null, userA)).status, 200);
 
   // Same user or second user cannot exceed max_redemptions=1.
-  assert.equal((await call('billing/checkout', { currency: 'CNY', coupon_code: 'FREE100' }, userA)).status, 409);
-  assert.equal((await call('billing/checkout', { currency: 'CNY', coupon_code: 'FREE100' }, userB)).status, 409);
+  assert.equal((await call('billing/checkout', { currency: 'USD', coupon_code: 'FREE100' }, userA)).status, 409);
+  assert.equal((await call('billing/checkout', { currency: 'USD', coupon_code: 'FREE100' }, userB)).status, 409);
 });
 
 test('manual paid order -> admin confirm unlocks Pro idempotently and refund revokes entitlement', async () => {
-  const { call } = setup();
+  const {call,sql} = setup();
   const user = (await call('auth/register', { name: 'ManualBuyer', registration_key: '4'.repeat(64) })).body.token;
-  await call('billing/admin/coupons', { code: 'SAVE15', discount_percent: 15, currency: 'CNY' }, admin);
-
-  // Currency restriction check.
-  assert.equal((await call('billing/quote', { currency: 'USD', coupon_code: 'SAVE15' }, user)).status, 400);
-
-  const checkout = await call('billing/checkout', { currency: 'CNY', coupon_code: 'SAVE15' }, user);
-  assert.equal(checkout.status, 201);
-  assert.equal(checkout.body.unlocked, false);
-  assert.equal(checkout.body.order.status, 'pending');
-  assert.equal(checkout.body.order.final_amount, 5942);
-  assert.equal((await call('pro/status', null, user)).body.active, false);
-
-  const orderId = checkout.body.order.id;
+  // Previously issued manual orders remain administrable. No new ones may be created.
+  assert.equal((await call('billing/checkout',{currency:'CNY'},user)).status,400);
+  const orderId = 'PRO-LEGACY';
+  sql.prepare(`INSERT INTO pro_orders(id,tenant_id,currency,base_amount,final_amount,provider,status,created_at,updated_at)
+    VALUES(?,2,'CNY',6990,6990,'manual','pending',1,1)`).run(orderId);
   const confirmed = await call(`billing/admin/orders/${orderId}/confirm`, {}, admin, 'POST');
   assert.equal(confirmed.status, 200);
   assert.equal(confirmed.body.already_paid, false);

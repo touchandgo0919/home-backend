@@ -1,5 +1,5 @@
 import { problem, readBody } from './library.js';
-import { createCreemCheckout, creemEnabled, creemWebhook } from './creem.js';
+import { createCreemCheckout, creemEnabled, creemWebhook, withdrawDiscount } from './creem.js';
 import { entitlement, isAdmin, PRO_PLANS } from './pro.js';
 
 export { PRO_PLANS };
@@ -9,16 +9,13 @@ const ANNUAL_DAYS = 365;
 const CODE_PATTERN = /^[A-Z0-9][A-Z0-9_-]{2,31}$/;
 
 function normalizeCurrency(value) {
-  const code = String(value || 'CNY').trim().toUpperCase();
-  if (code === 'RMB') return 'CNY';
-  if (!PRO_PLANS[code]) throw problem('Currency must be USD or CNY.');
-  return code;
+  if (String(value).trim().toUpperCase() !== 'USD') throw problem('年卡与订阅仅支持美元结账。');
+  return 'USD';
 }
 
 function normalizeCouponCurrency(value) {
   const code = String(value || 'ALL').trim().toUpperCase();
-  if (code === 'RMB') return 'CNY';
-  if (!['ALL', 'USD', 'CNY'].includes(code)) throw problem('Coupon currency must be ALL, USD, or CNY.');
+  if (!['ALL', 'USD'].includes(code)) throw problem('年卡与订阅仅支持美元优惠码。');
   return code;
 }
 
@@ -270,6 +267,24 @@ export async function billingWebhookRoute(request, env, path) {
   return { status: 200, body: { received: true } };
 }
 
+async function cancelPending(env, id, tenantId) {
+  const db = env.DB;
+  const order = await db.prepare(`SELECT provider,discount_id,reserved_until,status,provider_session_id
+    FROM pro_orders WHERE id=? AND tenant_id=?`).bind(id, tenantId).first();
+  if (!order) throw problem('订单不存在。', 404);
+  if (order.status === 'canceled') return;
+  if (order.status !== 'pending' || !['creem', 'manual'].includes(order.provider)) {
+    throw problem('订单状态已变化，请刷新。', 409);
+  }
+  if (order.provider === 'creem') {
+    if (!order.provider_session_id) throw problem('正在生成付款链接，请稍后再试。', 409);
+    await withdrawDiscount(env, order);
+  }
+  const result = await db.prepare(`UPDATE pro_orders SET status='canceled',checkout_url=NULL,updated_at=?
+    WHERE id=? AND tenant_id=? AND status='pending'`).bind(Date.now(), id, tenantId).run();
+  if (!result.meta.changes) throw problem('订单无法取消或不存在。', 409);
+}
+
 export async function billingRoutes(request, env, actor, path) {
   if (!path.startsWith('billing/')) return null;
   const db = env.DB;
@@ -280,6 +295,7 @@ export async function billingRoutes(request, env, actor, path) {
   if (method === 'GET' && path === 'billing/plans') {
     return ok({
       plans: PRO_PLANS,
+      pass_enabled: creemEnabled(env),
       creem_enabled: creemEnabled(env),
       stripe_enabled: Boolean(env.STRIPE_SECRET_KEY),
       entitlement: await entitlement(db, actor),
@@ -292,7 +308,7 @@ export async function billingRoutes(request, env, actor, path) {
       throw problem('操作过于频繁，请稍后重试。', 429);
     }
   }
-  if (['billing/orders', 'billing/quote', 'billing/checkout'].includes(path) || path.startsWith('billing/admin/')) {
+  if (path.startsWith('billing/orders') || ['billing/quote', 'billing/checkout'].includes(path) || path.startsWith('billing/admin/')) {
     await db.prepare(`UPDATE pro_orders SET status='expired',checkout_url=NULL WHERE status='pending'
       AND reserved_until IS NOT NULL AND reserved_until<=?`).bind(Date.now()).run();
   }
@@ -322,20 +338,24 @@ export async function billingRoutes(request, env, actor, path) {
     const orderId = generateOrderId();
     const now = Date.now();
     const isInstantFree = pricing.final_amount === 0;
-    const provider = isInstantFree ? 'coupon' : currency === 'USD' && creemEnabled(env) ? 'creem'
-      : env.STRIPE_SECRET_KEY ? 'stripe' : 'manual';
+    // Older clients only offered renewal on USD orders. Never silently swap products.
+    const requestedPlan = body?.plan ?? 'pro_annual';
+    if (!['pro_annual', 'pro_pass'].includes(requestedPlan)) throw problem('无效的 Pro 方案。');
+    const orderPlan = isInstantFree ? 'pro_pass' : requestedPlan;
+    const provider = isInstantFree ? 'coupon' : creemEnabled(env) ? 'creem'
+      : env.STRIPE_SECRET_KEY && orderPlan === 'pro_annual' ? 'stripe' : null;
     if (body?.expected_final_amount !== undefined && body.expected_final_amount !== pricing.final_amount) {
       throw problem('价格已变更，请重新确认优惠码和金额。', 409);
     }
-    if (provider === 'manual' && currency === 'USD') throw problem('美元支付暂不可用。', 503);
+    if (!provider) throw problem('美元支付暂不可用。', 503);
     const access = await entitlement(db, actor);
-    if (access.active && (provider === 'creem' || access.source === 'creem' || !access.expires_at)) {
+    if (access.active) {
       throw problem('Pro 已生效，无需重复订阅。', 409);
     }
     const pending = await db.prepare(`SELECT * FROM pro_orders WHERE tenant_id=? AND status='pending'
       AND (provider='creem' OR ?='creem') LIMIT 1`).bind(tenantId, provider).first();
     if (pending) {
-      if (pending.provider === provider && pending.coupon_id === (coupon?.id ?? null) &&
+      if (pending.provider === provider && pending.plan === orderPlan && pending.coupon_id === (coupon?.id ?? null) &&
           pending.final_amount === pricing.final_amount && pending.checkout_url) {
         return ok({ unlocked: false, checkout_url: pending.checkout_url, order: { id: pending.id } });
       }
@@ -346,8 +366,8 @@ export async function billingRoutes(request, env, actor, path) {
       await db.prepare(`INSERT INTO pro_orders(
         id,tenant_id,plan,duration_days,currency,base_amount,discount_percent,final_amount,
         coupon_id,coupon_code,provider,status,created_at,updated_at,reserved_until
-      ) VALUES(?,?,'pro_annual',?,?,?,?,?,?,?,?,'pending',?,?,?)`).bind(
-        orderId, tenantId, plan.duration_days, currency, pricing.base_amount,
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?)`).bind(
+        orderId, tenantId, orderPlan, plan.duration_days, currency, pricing.base_amount,
         pricing.discount_percent, pricing.final_amount, coupon?.id ?? null, coupon?.code ?? null,
         provider, now, now, reservedUntil
       ).run();
@@ -395,24 +415,20 @@ export async function billingRoutes(request, env, actor, path) {
       }, 201);
     }
 
-    return ok({
-      unlocked: false,
-      order: created,
-      entitlement: await entitlement(db, actor),
-    }, 201);
+    throw problem('支付暂不可用。', 503);
   }
 
   if (method === 'GET' && path === 'billing/orders') {
-    const { results } = await db.prepare(`SELECT id,currency,base_amount,discount_percent,final_amount,
+    const { results } = await db.prepare(`SELECT id,plan,currency,base_amount,discount_percent,final_amount,
       coupon_code,provider,status,reserved_until,paid_at,entitlement_expires_at,created_at
       FROM pro_orders WHERE tenant_id=? ORDER BY created_at DESC LIMIT 30`).bind(tenantId).all();
-    return ok({ data: results, entitlement: await entitlement(db, actor) });
+    return ok({ data: results, server_time: Date.now(), entitlement: await entitlement(db, actor) });
   }
 
   if (method === 'GET' && /^billing\/orders\/[A-Z0-9-]+$/i.test(path)) {
     const id = path.split('/')[2];
     const order = await db.prepare(`SELECT CASE WHEN provider='creem' AND status='pending' AND reserved_until>? THEN checkout_url END AS checkout_url,
-      id,currency,base_amount,discount_percent,final_amount,
+      id,plan,currency,base_amount,discount_percent,final_amount,
       coupon_code,provider,status,reserved_until,paid_at,entitlement_expires_at,created_at
       FROM pro_orders WHERE id=? AND tenant_id=?`).bind(Date.now(), id, tenantId).first();
     if (!order) throw problem('Order not found.', 404);
@@ -421,10 +437,7 @@ export async function billingRoutes(request, env, actor, path) {
 
   if (method === 'POST' && /^billing\/orders\/[A-Z0-9-]+\/cancel$/i.test(path)) {
     const id = path.split('/')[2];
-    const result = await db.prepare(
-      "UPDATE pro_orders SET status='canceled',updated_at=? WHERE provider='manual' AND id=? AND tenant_id=? AND status='pending'"
-    ).bind(Date.now(), id, tenantId).run();
-    if (!result.meta.changes) throw problem('订单无法取消或不存在。', 409);
+    await cancelPending(env, id, tenantId);
     return ok({ ok: true });
   }
 
@@ -492,7 +505,7 @@ export async function billingRoutes(request, env, actor, path) {
 
     if (method === 'GET' && path === 'billing/admin/orders') {
       const { results } = await db.prepare(`SELECT o.id,o.tenant_id,t.name AS tenant_name,t.slug AS tenant_slug,
-        o.currency,o.base_amount,o.discount_percent,o.final_amount,o.coupon_code,o.provider,o.status,
+        o.plan,o.currency,o.base_amount,o.discount_percent,o.final_amount,o.coupon_code,o.provider,o.status,
         o.paid_at,o.entitlement_expires_at,o.created_at
         FROM pro_orders o JOIN tenants t ON t.id=o.tenant_id
         ORDER BY o.created_at DESC LIMIT 100`).all();
@@ -524,10 +537,9 @@ export async function billingRoutes(request, env, actor, path) {
 
     if (method === 'POST' && /^billing\/admin\/orders\/[A-Z0-9-]+\/cancel$/i.test(path)) {
       const id = path.split('/')[3];
-      const result = await db.prepare(
-        "UPDATE pro_orders SET status='canceled',updated_at=? WHERE provider='manual' AND id=? AND status='pending'"
-      ).bind(Date.now(), id).run();
-      if (!result.meta.changes) throw problem('只有待支付订单可以取消。', 409);
+      const order = await db.prepare('SELECT tenant_id FROM pro_orders WHERE id=?').bind(id).first();
+      if (!order) throw problem('订单不存在。', 404);
+      await cancelPending(env, id, order.tenant_id);
       return ok({ ok: true });
     }
   }

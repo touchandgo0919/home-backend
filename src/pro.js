@@ -27,7 +27,6 @@ const rows = async statement => (await statement.all()).results;
 
 export const PRO_PLANS = Object.freeze({
   USD: { currency: 'USD', symbol: '$', base_amount: 999, duration_days: 365 },
-  CNY: { currency: 'CNY', symbol: '¥', base_amount: 6990, duration_days: 365 },
 });
 
 export const isAdmin = actor => ['platform', 'admin'].includes(actor.role);

@@ -10,21 +10,24 @@ release. See the [production architecture](../docs/home-deployment-architecture.
 ## Safe backend release
 
 For the toolbox and billing release, apply `migrations/0010_tool_items.sql` and
-`migrations/0011_pro_billing.sql`, then `migrations/0012_creem.sql` once after the verified pre-release backup, before
+`migrations/0011_pro_billing.sql`, then `migrations/0012_creem.sql` and `migrations/0013_late_checkout.sql` once after the verified pre-release backup, before
 starting the updated API and scheduled backup code. Both read the new tables.
 Deploy the frontend last.
 Notes, tasks and bookmark organization (bulk move & tags) are free for all
 signed-in accounts. Link checking, automatic backups and BlueLock require Pro
-(fixed annual plan: $9.99 USD / ¥69.90 CNY per year, supporting 5%–100% OFF
+(fixed annual plan: $9.99 USD for a 365-day pass or annual renewal, supporting 5%–100% OFF
 coupons in 5% steps). Full backups include notes, tasks, coupons and orders.
-Creem USD checkout uses the live Home Pro annual product. Configure
+Creem USD checkout uses separate products for the one-time pass and renewable subscription. Configure
 `CREEM_API_KEY` (products read, checkouts write, discounts write) and
 `CREEM_WEBHOOK_SECRET` in the private server environment. Subscribe
 `https://home.zhaoyouning.com/api/billing/webhooks/creem` to checkout.completed,
 subscription.paid and refund.created. Use the Home checkout button so payment
 is linked to an account. The public product link alone cannot identify a user.
 Coupons apply to the first year. Full discounts unlock 365 days locally,
-without a recurring payment. CNY orders use manual confirmation on AMD-2.
+without a recurring payment. New CNY and manual orders are disabled. A cancellation releases the local reservation
+and withdraws the checkout-specific discount. An already open Creem tab may still
+accept payment. Honor verified late payments without consuming a replacement
+order's coupon slot. Existing manual orders retain their handling.
 Platform and tenant administrators have free access. Only platform administrators
 can manage coupons. Process Creem refunds through Creem.
 
