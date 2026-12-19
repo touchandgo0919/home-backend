@@ -33,6 +33,12 @@ function validateDiscount(value) {
   return n;
 }
 
+function validateLifetime(value, discount) {
+  if (![true, false, 1, 0].includes(value)) throw problem('无效的 Pro 权益期限。');
+  if (value && discount !== 100) throw problem('仅全免优惠码可开通永久 Pro。');
+  return Number(value);
+}
+
 function validateMaxRedemptions(value) {
   if (value === null || value === undefined || value === '') return null;
   const n = Number(value);
@@ -79,7 +85,7 @@ async function resolveCoupon(db, tenantId, rawCode, currency) {
   if (!trimmed) return null;
   const code = normalizeCode(trimmed);
   const coupon = await db.prepare(
-    'SELECT id,code,discount_percent,currency,max_redemptions,redeemed_count,expires_at,active,note FROM promo_coupons WHERE code=?'
+    'SELECT id,code,discount_percent,currency,max_redemptions,redeemed_count,expires_at,active,note,lifetime FROM promo_coupons WHERE code=?'
   ).bind(code).first();
   if (!coupon) throw problem('优惠码不存在。', 404);
   if (!coupon.active) throw problem('该优惠码已停用。', 400);
@@ -111,7 +117,7 @@ async function computeNewExpiry(db, tenantId, durationDays, now) {
   return baseTime + durationDays * DAY_MS;
 }
 
-async function fulfillOrder(db, order) {
+async function fulfillOrder(db, order, lifetime = false) {
   if (order.status === 'paid') {
     return { already_paid: true, order };
   }
@@ -119,7 +125,7 @@ async function fulfillOrder(db, order) {
     throw problem('只有待支付订单可以确认解锁。', 409);
   }
   const now = Date.now();
-  const nextExpiry = await computeNewExpiry(db, order.tenant_id, order.duration_days || ANNUAL_DAYS, now);
+  const nextExpiry = lifetime ? null : await computeNewExpiry(db, order.tenant_id, order.duration_days || ANNUAL_DAYS, now);
   const statements = [
     db.prepare(`UPDATE pro_orders SET status='paid',paid_at=?,entitlement_expires_at=?,updated_at=?
       WHERE id=? AND status='pending'`)
@@ -320,9 +326,9 @@ export async function billingRoutes(request, env, actor, path) {
     const pricing = computeAmount(plan.base_amount, coupon ? coupon.discount_percent : 0);
     return ok({
       currency,
-      duration_days: plan.duration_days,
+      duration_days: coupon?.lifetime ? null : plan.duration_days,
       ...pricing,
-      coupon: coupon ? { code: coupon.code, discount_percent: coupon.discount_percent, currency: coupon.currency } : null,
+      coupon: coupon ? { code: coupon.code, discount_percent: coupon.discount_percent, currency: coupon.currency, lifetime: Boolean(coupon.lifetime) } : null,
       instant_unlock: pricing.final_amount === 0,
       creem_enabled: creemEnabled(env),
       stripe_enabled: Boolean(env.STRIPE_SECRET_KEY),
@@ -346,6 +352,9 @@ export async function billingRoutes(request, env, actor, path) {
       : env.STRIPE_SECRET_KEY && orderPlan === 'pro_annual' ? 'stripe' : null;
     if (body?.expected_final_amount !== undefined && body.expected_final_amount !== pricing.final_amount) {
       throw problem('价格已变更，请重新确认优惠码和金额。', 409);
+    }
+    if (body?.expected_lifetime !== undefined && body.expected_lifetime !== Boolean(coupon?.lifetime)) {
+      throw problem('权益期限已变更，请重新应用优惠码。', 409);
     }
     if (!provider) throw problem('美元支付暂不可用。', 503);
     const access = await entitlement(db, actor);
@@ -379,10 +388,10 @@ export async function billingRoutes(request, env, actor, path) {
     const created = await db.prepare('SELECT * FROM pro_orders WHERE id=?').bind(orderId).first();
 
     if (isInstantFree) {
-      const fulfilled = await fulfillOrder(db, created);
+      const fulfilled = await fulfillOrder(db, created, coupon.lifetime === 1);
       return ok({
         unlocked: true,
-        order: fulfilled.order,
+        order: coupon.lifetime ? { ...fulfilled.order, duration_days: null } : fulfilled.order,
         entitlement: await entitlement(db, actor),
       }, 201);
     }
@@ -459,13 +468,14 @@ export async function billingRoutes(request, env, actor, path) {
       const discount = validateDiscount(body?.discount_percent);
       const currency = normalizeCouponCurrency(body?.currency);
       const maxRedemptions = validateMaxRedemptions(body?.max_redemptions);
+      const lifetime = validateLifetime(body?.lifetime ?? false, discount);
       const expiresAt = validateExpiresAt(body?.expires_at);
       const active = body?.active === false || body?.active === 0 ? 0 : 1;
       const note = validateNote(body?.note);
       const now = Date.now();
       const result = await db.prepare(`INSERT INTO promo_coupons(
-        code,discount_percent,currency,max_redemptions,redeemed_count,expires_at,active,note,created_at,updated_at
-      ) VALUES(?,?,?,?,0,?,?,?,?,?)`).bind(code, discount, currency, maxRedemptions, expiresAt, active, note, now, now).run();
+        code,discount_percent,currency,max_redemptions,redeemed_count,expires_at,active,note,created_at,updated_at,lifetime
+      ) VALUES(?,?,?,?,0,?,?,?,?,?,?)`).bind(code, discount, currency, maxRedemptions, expiresAt, active, note, now, now, lifetime).run();
       const coupon = await db.prepare('SELECT * FROM promo_coupons WHERE id=?').bind(result.meta.last_row_id).first();
       return ok({ coupon }, 201);
     }
@@ -484,12 +494,13 @@ export async function billingRoutes(request, env, actor, path) {
         if (maxRedemptions !== null && maxRedemptions < existing.redeemed_count + reserved.n) {
           throw problem(`使用次数上限不能小于已使用和预留次数（${existing.redeemed_count + reserved.n}）。`, 400);
         }
+        const lifetime = validateLifetime(body?.lifetime ?? existing.lifetime, discount);
         const expiresAt = body?.expires_at !== undefined ? validateExpiresAt(body.expires_at) : existing.expires_at;
         const active = body?.active !== undefined ? (body.active ? 1 : 0) : existing.active;
         const note = body?.note !== undefined ? validateNote(body.note) : existing.note;
         await db.prepare(`UPDATE promo_coupons
-          SET discount_percent=?,currency=?,max_redemptions=?,expires_at=?,active=?,note=?,updated_at=?
-          WHERE id=?`).bind(discount, currency, maxRedemptions, expiresAt, active, note, Date.now(), couponId).run();
+          SET discount_percent=?,currency=?,max_redemptions=?,expires_at=?,active=?,note=?,updated_at=?,lifetime=?
+          WHERE id=?`).bind(discount, currency, maxRedemptions, expiresAt, active, note, Date.now(), lifetime, couponId).run();
         const coupon = await db.prepare('SELECT * FROM promo_coupons WHERE id=?').bind(couponId).first();
         return ok({ coupon });
       }

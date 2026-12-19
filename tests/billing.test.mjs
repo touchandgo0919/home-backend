@@ -61,7 +61,9 @@ test('100% off coupon instantly unlocks Pro for 365 days and enforces single-use
   assert.equal(quote.body.final_amount, 0);
   assert.equal(quote.body.instant_unlock, true);
 
-  const checkout = await call('billing/checkout', { currency: 'USD', coupon_code: 'FREE100' }, userA);
+  assert.equal(quote.body.coupon.lifetime, false);
+  const checkout = await call('billing/checkout', { currency: 'USD', coupon_code: 'FREE100', lifetime: true }, userA);
+  assert.equal(checkout.body.entitlement.expires_at, checkout.body.order.paid_at + 365 * 86400000);
   assert.equal(checkout.status, 201);
   assert.equal(checkout.body.unlocked, true);
   assert.equal(checkout.body.order.status, 'paid');
@@ -141,4 +143,33 @@ test('Stripe checkout & HMAC-verified webhook unlock Pro and verify amount/signa
   assert.equal(hook.status, 200);
   assert.equal(hook.body.unlocked, true);
   assert.equal((await call('pro/status', null, user)).body.active, true);
+});
+
+test('only explicitly lifetime full discounts grant permanent access, independent of redemption deadline', async () => {
+  const { call, sql } = setup();
+  const user = (await call('auth/register', { name: 'Buyer', registration_key: '7'.repeat(64) })).body.token;
+  const path = 'billing/admin/coupons';
+  const coupon = { code: 'LIFE100', discount_percent: 100, lifetime: true, expires_at: Date.now() + 60000 };
+  assert.equal((await call(path, coupon, user)).status, 403);
+  assert.equal((await call(path, { ...coupon, discount_percent: 95 }, admin)).status, 400);
+  const created = await call(path, coupon, admin);
+  assert.equal(created.status, 201);
+  const edit = path + '/' + created.body.coupon.id;
+  assert.equal((await call(edit, { discount_percent: 50 }, admin, 'PUT')).status, 400);
+  const request = { coupon_code: coupon.code };
+  const quote = (await call('billing/quote', request, user)).body;
+  assert.equal(quote.coupon.lifetime, true);
+  assert.equal(quote.duration_days, null);
+  assert.equal((await call('billing/checkout', { ...request, expected_lifetime: false }, user)).status, 409);
+  const checkout = await call('billing/checkout', { ...request, expected_lifetime: true }, user);
+  assert.equal(checkout.status, 201);
+  assert.equal(checkout.body.order.duration_days, null);
+  assert.equal(checkout.body.order.entitlement_expires_at, null);
+  assert.equal(checkout.body.entitlement.expires_at, null);
+  assert.equal((await call(edit, { expires_at: 1 }, admin, 'PUT')).status, 200);
+  assert.equal((await call('billing/quote', request, user)).status, 400);
+  const status = await call('pro/status', null, user);
+  assert.equal(status.body.active, true);
+  assert.equal(status.body.expires_at, null);
+  assert.equal(sql.prepare('SELECT redeemed_count FROM promo_coupons').get().redeemed_count, 1);
 });
