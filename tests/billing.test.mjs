@@ -27,8 +27,8 @@ test('coupon management enforces 5-100% step-5% discounts and admin-only access'
 
   const quoteUsd = await call('billing/quote', { currency: 'USD', coupon_code: 'launch20' }, user);
   assert.equal(quoteUsd.status, 200);
-  assert.equal(quoteUsd.body.base_amount, 990);
-  assert.equal(quoteUsd.body.final_amount, 792);
+  assert.equal(quoteUsd.body.base_amount, 999);
+  assert.equal(quoteUsd.body.final_amount, 799);
   assert.equal(quoteUsd.body.instant_unlock, false);
 
   const quoteCny = await call('billing/quote', { currency: 'CNY', coupon_code: 'LAUNCH20' }, user);
@@ -132,7 +132,7 @@ test('Stripe checkout & HMAC-verified webhook unlock Pro and verify amount/signa
       object: {
         id: 'cs_test_123',
         payment_status: 'paid',
-        amount_total: 990,
+        amount_total: 999,
         currency: 'usd',
         client_reference_id: orderId,
         metadata: { order_id: orderId },

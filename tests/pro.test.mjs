@@ -3,11 +3,11 @@ import assert from 'node:assert/strict';
 import { setup } from './helpers.mjs';
 import { createBackup } from '../src/backups.js';
 
-const admin = 'platform-test-token', user = 'additional-admin';
+const admin = 'platform-test-token', user = 'additional-editor';
 
 function setupUser() {
   const context = setup();
-  context.sql.prepare("INSERT INTO tenant_tokens (tenant_id,name,token,role) VALUES (1,'Additional admin',?,'admin')").run(user);
+  context.sql.prepare("INSERT INTO tenant_tokens (tenant_id,name,token,role) VALUES (1,'Additional editor',?,'editor')").run(user);
   return context;
 }
 

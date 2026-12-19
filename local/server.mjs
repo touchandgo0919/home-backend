@@ -17,6 +17,8 @@ const env = {
   PROXY_SHARED_SECRET: process.env.PROXY_SHARED_SECRET || "",
   GOOGLE_CLIENT_ID: process.env.GOOGLE_CLIENT_ID || "",
   CORS_ORIGIN: process.env.CORS_ORIGIN || "*",
+  CREEM_API_KEY: process.env.CREEM_API_KEY || "",
+  CREEM_WEBHOOK_SECRET: process.env.CREEM_WEBHOOK_SECRET || "",
   STRIPE_SECRET_KEY: process.env.STRIPE_SECRET_KEY || "",
   STRIPE_WEBHOOK_SECRET: process.env.STRIPE_WEBHOOK_SECRET || "",
   SITE_ORIGIN: process.env.SITE_ORIGIN || "",

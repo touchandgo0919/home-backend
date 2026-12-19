@@ -1,6 +1,6 @@
 import { problem, sha } from './library.js';
 import { requirePro } from './pro.js';
-const TABLES=['tenants','tenant_tokens','categories','bookmarks','write_requests','tenant_entitlements','bookmark_tags','pro_link_checks','pro_link_check_usage','user_identities','tool_items','promo_coupons','pro_orders','coupon_redemptions'];
+const TABLES=['tenants','tenant_tokens','categories','bookmarks','write_requests','tenant_entitlements','bookmark_tags','pro_link_checks','pro_link_check_usage','user_identities','tool_items','promo_coupons','pro_orders','coupon_redemptions','creem_payments'];
 const RETENTION=35*86400;
 export async function createBackup(env){
  if(!env.HOME_BACKUPS)throw problem('Backup storage is not configured.',503);

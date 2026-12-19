@@ -10,13 +10,24 @@ release. See the [production architecture](../docs/home-deployment-architecture.
 ## Safe backend release
 
 For the toolbox and billing release, apply `migrations/0010_tool_items.sql` and
-`migrations/0011_pro_billing.sql` after the verified pre-release backup, before
+`migrations/0011_pro_billing.sql`, then `migrations/0012_creem.sql` once after the verified pre-release backup, before
 starting the updated API and scheduled backup code. Both read the new tables.
 Deploy the frontend last.
 Notes, tasks and bookmark organization (bulk move & tags) are free for all
 signed-in accounts. Link checking, automatic backups and BlueLock require Pro
-(fixed annual plan: $9.90 USD / ¥69.90 CNY per year, supporting 5%–100% OFF
+(fixed annual plan: $9.99 USD / ¥69.90 CNY per year, supporting 5%–100% OFF
 coupons in 5% steps). Full backups include notes, tasks, coupons and orders.
+Creem USD checkout uses the live Home Pro annual product. Configure
+`CREEM_API_KEY` (products read, checkouts write, discounts write) and
+`CREEM_WEBHOOK_SECRET` in the private server environment. Subscribe
+`https://home.zhaoyouning.com/api/billing/webhooks/creem` to checkout.completed,
+subscription.paid and refund.created. Use the Home checkout button so payment
+is linked to an account. The public product link alone cannot identify a user.
+Coupons apply to the first year. Full discounts unlock 365 days locally,
+without a recurring payment. CNY orders use manual confirmation on AMD-2.
+Platform and tenant administrators have free access. Only platform administrators
+can manage coupons. Process Creem refunds through Creem.
+
 The bookmark restore flow merges only collections and bookmarks.
 
 1. Take and validate a fresh backup with `systemctl start home-amd2-backup.service`.

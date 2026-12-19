@@ -26,18 +26,25 @@ const tagsOf = value => {
 const rows = async statement => (await statement.all()).results;
 
 export const PRO_PLANS = Object.freeze({
-  USD: { currency: 'USD', symbol: '$', base_amount: 990, duration_days: 365 },
+  USD: { currency: 'USD', symbol: '$', base_amount: 999, duration_days: 365 },
   CNY: { currency: 'CNY', symbol: '¥', base_amount: 6990, duration_days: 365 },
 });
 
+export const isAdmin = actor => ['platform', 'admin'].includes(actor.role);
+
 export async function entitlement(db, actor) {
-  if (actor.role === 'platform') return { plan: 'pro', active: true, expires_at: null, source: 'platform_preview' };
+  if (isAdmin(actor)) return { plan: 'pro', active: true, expires_at: null, source: 'admin' };
   const grant = await db.prepare('SELECT plan, expires_at, source FROM tenant_entitlements WHERE tenant_id=?').bind(actor.tenant.id).first();
+  const payment = await db.prepare(`SELECT MAX(p.expires_at) AS expiry FROM creem_payments p
+    JOIN pro_orders o ON o.id=p.order_id WHERE o.tenant_id=? AND p.refunded=0`).bind(actor.tenant.id).first();
+  if (payment.expiry > Date.now() && !(grant?.plan === 'pro' && (grant.expires_at === null || grant.expires_at >= payment.expiry))) {
+    return { plan: 'pro', active: true, expires_at: payment.expiry, source: 'creem' };
+  }
   const active = grant?.plan === 'pro' && (grant.expires_at === null || grant.expires_at > Date.now());
   return { plan: active ? 'pro' : 'free', active, expires_at: grant?.expires_at ?? null, source: active ? grant.source : null };
 }
 export async function requirePro(db, actor) {
-  if (!(await entitlement(db, actor)).active) throw problem('Pro access is required. Payments are not available yet.', 403);
+  if (!(await entitlement(db, actor)).active) throw problem('Pro access is required.', 403);
 }
 
 function checkableUrl(value) {
@@ -66,7 +73,7 @@ export async function proRoutes(request, env, actor, path) {
   const db = env.DB, tenant = actor.tenant.id, method = request.method.toUpperCase();
   const ok = (body, status = 200) => ({ body, status });
   if (method === 'GET' && path === 'pro/status') {
-    return ok({ ...await entitlement(db, actor), purchase_available: true,
+    return ok({ ...await entitlement(db, actor), purchase_available: !isAdmin(actor),
       pricing: PRO_PLANS,
       features: ['link_check', 'backups', 'bluelock'] });
   }
